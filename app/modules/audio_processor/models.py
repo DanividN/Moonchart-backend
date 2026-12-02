@@ -10,6 +10,7 @@ class AudioAsset(Base):
     __tablename__ = "audio_assets"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), index=True, nullable=True)
     project_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("projects.id"), index=True, nullable=True)
     s3_key: Mapped[str] = mapped_column(unique=True)
     asset_type: Mapped[str] # 'master_track', 'stem', 'midi_export'
@@ -20,6 +21,7 @@ class ProcessingJob(Base):
     __tablename__ = "processing_jobs"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), index=True, nullable=True)
     project_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("projects.id"), index=True, nullable=True)
     task_id_uuid: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True) # Celery task id
     job_type: Mapped[str] # 'bpm_detection', 'source_separation', 'midi_generation'

@@ -16,7 +16,14 @@ class Settings(BaseSettings):
     # Security
     SECRET_KEY: str
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 120
+    ALLOWED_ORIGINS: list[str] = [
+        "http://localhost:3300",
+        "http://127.0.0.1:3300",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
+    MAX_AUDIO_UPLOAD_MB: int = 100
     
     # AWS S3
     AWS_ACCESS_KEY_ID: str | None = None

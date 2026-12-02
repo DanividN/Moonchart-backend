@@ -1,9 +1,14 @@
+from bisect import bisect_left, bisect_right
 import os
-import numpy as np
+import shutil
+import subprocess
+import sys
+from typing import Any, Dict, List, Tuple
+
 import librosa
+import numpy as np
 import pretty_midi
 import structlog
-from typing import Dict, List, Tuple, Any
 
 logger = structlog.get_logger()
 
@@ -13,13 +18,13 @@ NOTE_MAPPINGS = {
         "EXPERT": {"G": 96, "R": 97, "Y": 98, "B": 99, "O": 100},
         "HARD": {"G": 84, "R": 85, "Y": 86, "B": 87, "O": 88},
         "MEDIUM": {"G": 72, "R": 73, "Y": 74, "B": 75},
-        "EASY": {"G": 60, "R": 61, "Y": 62}
+        "EASY": {"G": 60, "R": 61, "Y": 62},
     },
     "PART BASS": {
         "EXPERT": {"G": 96, "R": 97, "Y": 98, "B": 99, "O": 100},
         "HARD": {"G": 84, "R": 85, "Y": 86, "B": 87, "O": 88},
         "MEDIUM": {"G": 72, "R": 73, "Y": 74, "B": 75},
-        "EASY": {"G": 60, "R": 61, "Y": 62}
+        "EASY": {"G": 60, "R": 61, "Y": 62},
     },
     "PART DRUMS": {
         "EXPERT": {"KICK": 96, "SNARE": 97, "HIHAT": 98, "TOM1": 99, "CYMBAL": 100}
@@ -28,9 +33,157 @@ NOTE_MAPPINGS = {
         "EXPERT": {"G": 96, "R": 97, "Y": 98, "B": 99, "O": 100},
         "HARD": {"G": 84, "R": 85, "Y": 86, "B": 87, "O": 88},
         "MEDIUM": {"G": 72, "R": 73, "Y": 74, "B": 75},
-        "EASY": {"G": 60, "R": 61, "Y": 62}
-    }
+        "EASY": {"G": 60, "R": 61, "Y": 62},
+    },
 }
+
+DIFFICULTY_PROFILES = {
+    "easy": {
+        "max_lane": 2,
+        "min_gap_mult": 4.0,
+        "rel_gate_add": 0.28,
+        "allow_bursts": False,
+        "burst_bias": 1.0,
+        "allow_chords": False,
+        "max_chord_size": 1,
+        "allow_hopo": False,
+        "allow_tap": False,
+        "allow_open": False,
+        "allow_phrases": False,
+        "strength_floor": 0.32,
+    },
+    "medium": {
+        "max_lane": 3,
+        "min_gap_mult": 2.0,
+        "rel_gate_add": 0.18,
+        "allow_bursts": False,
+        "burst_bias": 1.0,
+        "allow_chords": True,
+        "max_chord_size": 2,
+        "allow_hopo": True,
+        "allow_tap": False,
+        "allow_open": False,
+        "allow_phrases": False,
+        "strength_floor": 0.22,
+    },
+    "hard": {
+        "max_lane": 4,
+        "min_gap_mult": 1.0,
+        "genre_gap_floor": 2.0,
+        "rel_gate_add": 0.09,
+        "allow_bursts": True,
+        "burst_bias": 0.14,
+        "allow_chords": True,
+        "max_chord_size": 2,
+        "allow_hopo": True,
+        "allow_tap": False,
+        "allow_open": True,
+        "allow_phrases": True,
+        "strength_floor": 0.15,
+    },
+    "expert": {
+        "max_lane": 4,
+        "min_gap_mult": 1.0,
+        "genre_gap_floor": 1.0,
+        "rel_gate_add": 0.0,
+        "allow_bursts": True,
+        "burst_bias": 0.0,
+        "allow_chords": True,
+        "max_chord_size": 3,
+        "allow_hopo": True,
+        "allow_tap": True,
+        "allow_open": True,
+        "allow_phrases": True,
+        "strength_floor": 0.08,
+    },
+}
+
+GENRE_PROFILES: Dict[str, Dict[str, Any]] = {
+    "pop": {
+        "key": "pop",
+        "label": "Pop / Electrónica / Synth",
+        "bp_onset_bias": 0.10,
+        "bp_frame_bias": 0.08,
+        "bp_min_note_ms": 95.0,
+        "chord_cluster_sec": 0.080,
+        "min_gap_mult_scale": 2.0,
+        "burst_strength_floor": 0.78,
+        "rms_rel_gate": 0.48,
+        "strength_floor_bias": 0.18,
+        "max_chord_cap": 2,
+        "allow_dense_chords": False,
+        "allow_tap": True,
+    },
+    "ballad": {
+        "key": "ballad",
+        "label": "Balada / Acústica / R&B",
+        "bp_onset_bias": 0.13,
+        "bp_frame_bias": 0.10,
+        "bp_min_note_ms": 120.0,
+        "chord_cluster_sec": 0.095,
+        "min_gap_mult_scale": 2.5,
+        "burst_strength_floor": 0.85,
+        "rms_rel_gate": 0.52,
+        "strength_floor_bias": 0.22,
+        "max_chord_cap": 2,
+        "allow_dense_chords": False,
+        "allow_tap": False,
+    },
+    "rock": {
+        "key": "rock",
+        "label": "Rock / Indie / Punk",
+        "bp_onset_bias": 0.03,
+        "bp_frame_bias": 0.02,
+        "bp_min_note_ms": 75.0,
+        "chord_cluster_sec": 0.045,
+        "min_gap_mult_scale": 1.5,
+        "burst_strength_floor": 0.62,
+        "rms_rel_gate": 0.34,
+        "strength_floor_bias": 0.08,
+        "max_chord_cap": 3,
+        "allow_dense_chords": True,
+        "allow_tap": True,
+    },
+    "metal": {
+        "key": "metal",
+        "label": "Metal / Shred / Prog",
+        "bp_onset_bias": -0.04,
+        "bp_frame_bias": -0.03,
+        "bp_min_note_ms": 60.0,
+        "chord_cluster_sec": 0.030,
+        "min_gap_mult_scale": 1.0,
+        "burst_strength_floor": 0.45,
+        "rms_rel_gate": 0.20,
+        "strength_floor_bias": 0.0,
+        "max_chord_cap": 3,
+        "allow_dense_chords": True,
+        "allow_tap": True,
+    },
+    "funk": {
+        "key": "funk",
+        "label": "Funk / Hip-Hop / Urbano",
+        "bp_onset_bias": 0.07,
+        "bp_frame_bias": 0.05,
+        "bp_min_note_ms": 80.0,
+        "chord_cluster_sec": 0.060,
+        "min_gap_mult_scale": 1.5,
+        "burst_strength_floor": 0.68,
+        "rms_rel_gate": 0.42,
+        "strength_floor_bias": 0.12,
+        "max_chord_cap": 2,
+        "allow_dense_chords": False,
+        "allow_tap": True,
+    },
+}
+
+_GENRE_ALIASES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    (("metal", "shred", "prog", "thrash", "djent", "hardcore", "heavy"), "metal"),
+    (("ballad", "balada", "acoustic", "acustica", "acústica", "r&b", "rnb", "soul", "folk", "jazz", "lofi"), "ballad"),
+    (("pop", "synth", "electronic", "electrónica", "electronica", "edm", "dance", "disco", "electro"), "pop"),
+    (("funk", "hiphop", "hip-hop", "hip hop", "rap", "urbano", "latin", "latino", "reggaeton", "groove"), "funk"),
+    (("rock", "indie", "punk", "alt", "alternative", "grunge"), "rock"),
+)
+
 
 class AudioProcessor:
     def __init__(self, sample_rate: int = 44100):
@@ -43,415 +196,1099 @@ class AudioProcessor:
         return y, sr
 
     def analyze_tempo(self, y: np.ndarray) -> Dict[str, Any]:
-        """
-        Detects base BPM, dynamic tempo map and beat alignments.
-        Uses librosa beat tracking.
-        """
+        """Detects base BPM and beat alignments using librosa beat tracking."""
         logger.info("Analyzing tempo and beats")
+        if len(y) == 0:
+            return {"bpm": 120.0, "beat_times": [], "beat_frames": []}
+
         onset_env = librosa.onset.onset_strength(y=y, sr=self.sr)
-        
-        # Estimate global tempo
         tempo, beats = librosa.beat.beat_track(onset_envelope=onset_env, sr=self.sr)
         beat_times = librosa.frames_to_time(beats, sr=self.sr)
-        
-        # Flat BPM conversion for safety
         bpm_val = float(tempo[0]) if isinstance(tempo, np.ndarray) else float(tempo)
-        
+        if not np.isfinite(bpm_val) or bpm_val <= 0:
+            bpm_val = 120.0
+
         logger.info("Tempo detection completed", bpm=bpm_val, beat_count=len(beat_times))
         return {
             "bpm": bpm_val,
             "beat_times": beat_times.tolist(),
-            "beat_frames": beats.tolist()
+            "beat_frames": beats.tolist(),
         }
 
-    def detect_notes_and_onsets(self, y: np.ndarray, instrument: str = "guitar", options: dict = None) -> Dict[str, List[Any]]:
+    def _apply_sos_filter(self, sos: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Applies zero-phase SOS filtering when buffer length allows, falling back to sosfilt."""
+        from scipy.signal import sosfilt, sosfiltfilt
+
+        if len(y) > 27:
+            return sosfiltfilt(sos, y)
+        return sosfilt(sos, y)
+
+    def _detect_band_onsets(
+        self,
+        y_band: np.ndarray,
+        rms: np.ndarray | None,
+        rms_threshold: float,
+        sens_factor: float,
+        wait_base: int,
+        pre_max_base: int,
+        pre_avg_base: int,
+        delta_base: float,
+    ) -> List[Dict[str, Any]]:
+        """Extracts backtracked onset timestamps, per-band adaptive RMS, and strength."""
+        if len(y_band) == 0:
+            return []
+
+        band_rms = librosa.feature.rms(y=y_band, frame_length=2048, hop_length=512)[0]
+        if len(band_rms) == 0:
+            return []
+        noise_floor = float(np.percentile(band_rms, 15))
+        adaptive_thresh = max(rms_threshold * 0.6, noise_floor * 1.65)
+
+        env = librosa.onset.onset_strength(y=y_band, sr=self.sr)
+        max_env = float(np.max(env)) if len(env) > 0 else 0.0
+        if max_env <= 0:
+            return []
+
+        peaks = librosa.onset.onset_detect(
+            onset_envelope=env,
+            sr=self.sr,
+            backtrack=True,
+            wait=max(1, int(wait_base * sens_factor)),
+            pre_max=max(1, int(pre_max_base * sens_factor)),
+            post_max=max(1, int(pre_max_base * sens_factor)),
+            pre_avg=max(1, int(pre_avg_base * sens_factor)),
+            post_avg=max(1, int(pre_avg_base * sens_factor)),
+            delta=max(0.02, delta_base * sens_factor),
+        )
+
+        results: List[Dict[str, Any]] = []
+        for p in peaks:
+            if p >= len(band_rms):
+                continue
+            local_rms = float(np.max(band_rms[p : min(len(band_rms), p + 3)]))
+            if local_rms <= adaptive_thresh:
+                continue
+            strength = float(min(1.0, max(0.0, np.max(env[p : min(len(env), p + 3)]) / max_env)))
+            tail_end = min(len(band_rms), p + 10)
+            tail_rms = float(np.mean(band_rms[p + 1 : tail_end])) if p + 1 < tail_end else 0.0
+            sustain_ratio = float(tail_rms / max(local_rms, 1e-6))
+            results.append(
+                {
+                    "time": float(librosa.frames_to_time(p, sr=self.sr)),
+                    "pitch": 0.0,
+                    "strength": strength,
+                    "rms": local_rms,
+                    "sustain_ratio": sustain_ratio,
+                    "chord_density": 1,
+                }
+            )
+        return results
+
+    def _suppress_cross_bleed(
+        self,
+        dominant_hits: List[Dict[str, Any]],
+        bleed_candidates: List[Dict[str, Any]],
+        window_sec: float = 0.022,
+        dom_ratio: float = 0.9,
+    ) -> List[Dict[str, Any]]:
+        """Filters simultaneous phantom hits on bleed-prone bands (e.g. snare rattle triggering tom)."""
+        if not dominant_hits or not bleed_candidates:
+            return bleed_candidates
+        dom_times = np.array([h["time"] for h in dominant_hits], dtype=np.float64)
+        filtered: List[Dict[str, Any]] = []
+        for cand in bleed_candidates:
+            idx = bisect_left(dom_times, cand["time"] - window_sec)
+            suppressed = False
+            while idx < len(dom_times) and dom_times[idx] <= cand["time"] + window_sec:
+                if dominant_hits[idx]["rms"] >= cand["rms"] * dom_ratio:
+                    suppressed = True
+                    break
+                idx += 1
+            if not suppressed:
+                filtered.append(cand)
+        return filtered
+
+    def detect_notes_and_onsets(
+        self, y: np.ndarray, instrument: str = "guitar", options: dict | None = None
+    ) -> Dict[str, List[Dict[str, Any]]]:
         """
-        Detects note onsets (transients) using tailored DSP filters.
-        For drums, applies multi-band separation to isolate Kick, Snare, and Hi-Hats.
+        Detects note onsets using per-band adaptive DSP + cross-bleed suppression for drums,
+        HPSS + backtracked SuperFlux/YIN/Chroma DSP for melodic tracks, or precomputed Basic Pitch neural events.
         """
         logger.info("Detecting onsets/transients with advanced DSP", instrument=instrument)
-        from scipy.signal import butter, sosfilt
-        
+        from scipy.signal import butter
+
         options = options or {}
-        # Hardcode values since UI sliders are removed for cleaner interface
-        sensitivity = 50.0
-        complexity = 60.0
-        
-        # sensitivity 0 -> higher thresholds (fewer notes), 100 -> lower thresholds (more notes)
-        sens_factor = 1.0 - ((sensitivity - 50.0) / 100.0) # 50 = 1.0, 100 = 0.5, 0 = 1.5
-        
-        # Calculate RMS energy for noise gate
+        if len(y) == 0:
+            return {}
+
+        neural_events = options.get("neural_events")
+        if instrument in ("guitar", "bass") and isinstance(neural_events, list) and len(neural_events) > 0:
+            logger.info("Using precomputed Basic Pitch neural events", instrument=instrument, count=len(neural_events))
+            return {"default": neural_events}
+
+        sensitivity = float(options.get("sensitivity", 55.0))
+        sensitivity = max(10.0, min(100.0, sensitivity))
+        # sensitivity 50 -> 1.0, 100 -> 0.5 (more notes), 10 -> 1.4 (fewer notes)
+        sens_factor = max(0.45, 1.0 - ((sensitivity - 50.0) / 100.0))
+
         rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=512)[0]
-        rms_threshold = 0.02 # Threshold for absolute silence
-        
-        def filter_peaks(peaks):
-            return np.array([p for p in peaks if p < len(rms) and rms[p] > rms_threshold])
-        
-        onsets_dict = {}
-        
+        noise_floor = float(np.percentile(rms, 15)) if len(rms) > 0 else 0.0
+        rms_threshold = max(0.008, 0.02 * sens_factor, noise_floor * 1.5)
+
+        onsets_dict: Dict[str, List[Dict[str, Any]]] = {}
+
         if instrument == "drums":
-            # Multi-Band Drum Transcription
-            # 1. KICK (< 150 Hz)
-            sos_kick = butter(4, 150, 'low', fs=self.sr, output='sos')
-            y_kick = sosfilt(sos_kick, y)
-            env_kick = librosa.onset.onset_strength(y=y_kick, sr=self.sr)
-            peaks_kick = librosa.onset.onset_detect(onset_envelope=env_kick, sr=self.sr, wait=int(12*sens_factor), pre_max=int(4*sens_factor), post_max=int(4*sens_factor), pre_avg=int(8*sens_factor), post_avg=int(8*sens_factor), delta=0.20*sens_factor)
-            peaks_kick = filter_peaks(peaks_kick)
-            onsets_dict["kick"] = [{"time": float(t), "pitch": 0.0} for t in librosa.frames_to_time(peaks_kick, sr=self.sr)]
-            
-            # 2. SNARE (200 - 1000 Hz)
-            sos_snare = butter(4, [200, 1000], 'bandpass', fs=self.sr, output='sos')
-            y_snare = sosfilt(sos_snare, y)
-            env_snare = librosa.onset.onset_strength(y=y_snare, sr=self.sr)
-            peaks_snare = librosa.onset.onset_detect(onset_envelope=env_snare, sr=self.sr, wait=int(12*sens_factor), pre_max=int(4*sens_factor), post_max=int(4*sens_factor), pre_avg=int(10*sens_factor), post_avg=int(10*sens_factor), delta=0.20*sens_factor)
-            peaks_snare = filter_peaks(peaks_snare)
-            onsets_dict["snare"] = [{"time": float(t), "pitch": 0.0} for t in librosa.frames_to_time(peaks_snare, sr=self.sr)]
-            
-            # 3. HI-HAT / CYMBALS (> 5000 Hz)
-            sos_hh = butter(4, 5000, 'high', fs=self.sr, output='sos')
-            y_hh = sosfilt(sos_hh, y)
-            env_hh = librosa.onset.onset_strength(y=y_hh, sr=self.sr)
-            peaks_hh = librosa.onset.onset_detect(onset_envelope=env_hh, sr=self.sr, wait=int(8*sens_factor), pre_max=int(2*sens_factor), post_max=int(2*sens_factor), pre_avg=int(6*sens_factor), post_avg=int(6*sens_factor), delta=0.15*sens_factor)
-            peaks_hh = filter_peaks(peaks_hh)
-            onsets_dict["hihat"] = [{"time": float(t), "pitch": 0.0} for t in librosa.frames_to_time(peaks_hh, sr=self.sr)]
-            
+            # 1. KICK (< 150 Hz) -> Lane 0
+            sos_kick = butter(4, 150, "low", fs=self.sr, output="sos")
+            y_kick = self._apply_sos_filter(sos_kick, y)
+            onsets_dict["kick"] = self._detect_band_onsets(
+                y_kick, rms, rms_threshold * 0.9, sens_factor, 10, 3, 8, 0.18
+            )
+
+            # 2. SNARE (200 - 1100 Hz) -> Lane 1
+            sos_snare = butter(4, [200, 1100], "bandpass", fs=self.sr, output="sos")
+            y_snare = self._apply_sos_filter(sos_snare, y)
+            snare_hits = self._detect_band_onsets(
+                y_snare, rms, rms_threshold * 0.9, sens_factor, 10, 3, 8, 0.18
+            )
+            onsets_dict["snare"] = snare_hits
+
+            # 3. TOMS (1100 - 4500 Hz) -> Lane 3 (with snare wire bleed suppression)
+            sos_tom = butter(4, [1100, 4500], "bandpass", fs=self.sr, output="sos")
+            y_tom = self._apply_sos_filter(sos_tom, y)
+            raw_toms = self._detect_band_onsets(
+                y_tom, rms, rms_threshold, sens_factor, 10, 3, 8, 0.22
+            )
+            onsets_dict["tom"] = self._suppress_cross_bleed(snare_hits, raw_toms, window_sec=0.022, dom_ratio=0.85)
+
+            # 4. HI-HAT vs CRASH (> 5000 Hz) -> Lane 2 (Hi-Hat) / Lane 4 (Crash)
+            sos_cym = butter(4, 5000, "high", fs=self.sr, output="sos")
+            y_cym = self._apply_sos_filter(sos_cym, y)
+            cymbal_hits = self._detect_band_onsets(
+                y_cym, rms, rms_threshold * 0.75, sens_factor, 7, 2, 6, 0.14
+            )
+            hihats: List[Dict[str, Any]] = []
+            crashes: List[Dict[str, Any]] = []
+            for hit in cymbal_hits:
+                if hit["strength"] >= 0.70 and hit["sustain_ratio"] >= 0.50:
+                    crashes.append(hit)
+                else:
+                    hihats.append(hit)
+            onsets_dict["hihat"] = hihats
+            onsets_dict["crash"] = crashes
+
         elif instrument in ["bass", "guitar", "vocals"]:
-            # SuperFlux algorithm for precise onset detection
-            # 1. Compute Mel Spectrogram
-            S = librosa.feature.melspectrogram(y=y, sr=self.sr, n_mels=128, fmax=8000)
-            S_db = librosa.power_to_db(S, ref=np.max)
-            
-            # 2. Compute onset strength with SuperFlux parameters (max_size=3 avoids double-hits)
+            # Harmonic-Percussive Separation isolates clean attacks vs pitched sustains
+            if len(y) >= self.sr // 2:
+                try:
+                    y_harm, y_perc = librosa.effects.hpss(y, margin=1.5)
+                except Exception:
+                    y_harm, y_perc = y, y
+            else:
+                y_harm, y_perc = y, y
+
+            S_perc = librosa.feature.melspectrogram(y=y_perc, sr=self.sr, n_mels=128, fmax=8000)
+            S_db = librosa.power_to_db(S_perc, ref=np.max)
             onset_env = librosa.onset.onset_strength(S=S_db, sr=self.sr, max_size=3)
-            
-            # 3. Detect peaks
-            # Delta ajustado para detectar todos los rasgueos de guitarra/bajo sin perder notas (0.08)
-            peaks = librosa.onset.onset_detect(onset_envelope=onset_env, sr=self.sr, backtrack=False,
-                                               wait=int(8*sens_factor), pre_max=int(3*sens_factor), 
-                                               post_max=int(3*sens_factor), pre_avg=int(5*sens_factor), 
-                                               post_avg=int(5*sens_factor), delta=0.08*sens_factor)
-            
-            peaks = filter_peaks(peaks)
-            
-            # 4. Pitch Tracking Estable (Spectral Centroid)
-            # YIN es errático con acordes (audio polifónico). Spectral Centroid da un "color" tonal estable.
-            centroids = librosa.feature.spectral_centroid(y=y, sr=self.sr)[0]
-            
-            onsets_with_pitch = []
-            
+            max_env = float(np.max(onset_env)) if len(onset_env) > 0 else 0.0
+            if max_env <= 0:
+                return {"default": []}
+
+            peaks = librosa.onset.onset_detect(
+                onset_envelope=onset_env,
+                sr=self.sr,
+                backtrack=True,
+                wait=max(1, int(8 * sens_factor)),
+                pre_max=max(1, int(3 * sens_factor)),
+                post_max=max(1, int(3 * sens_factor)),
+                pre_avg=max(1, int(5 * sens_factor)),
+                post_avg=max(1, int(5 * sens_factor)),
+                delta=max(0.03, 0.08 * sens_factor),
+            )
+
+            rms_harm = librosa.feature.rms(y=y_harm, frame_length=2048, hop_length=512)[0]
+            centroids = librosa.feature.spectral_centroid(y=y_harm, sr=self.sr)[0]
+
+            # Chromagram for harmonic pitch class & chord spread
+            chroma = None
+            try:
+                chroma = librosa.feature.chroma_cqt(y=y_harm, sr=self.sr)
+            except Exception:
+                try:
+                    chroma = librosa.feature.chroma_stft(y=y_harm, sr=self.sr)
+                except Exception:
+                    chroma = None
+
+            # Fundamental frequency contour (YIN) for monophonic instruments (bass, vocals)
+            f0_series = None
+            if instrument in ["bass", "vocals"] and len(y_harm) >= 2048:
+                fmin = 35.0 if instrument == "bass" else 80.0
+                fmax = 420.0 if instrument == "bass" else 1100.0
+                try:
+                    f0_series = librosa.yin(y_harm, fmin=fmin, fmax=fmax, sr=self.sr, frame_length=2048, hop_length=512)
+                except Exception:
+                    f0_series = None
+
+            onsets_with_pitch: List[Dict[str, Any]] = []
             for peak in peaks:
-                # Obtenemos el centroide en el frame del pico (asegurando límites)
-                peak_idx = min(len(centroids) - 1, max(0, peak))
-                pitch = float(centroids[peak_idx])
-                        
-                onsets_with_pitch.append({
-                    "time": float(librosa.frames_to_time(peak, sr=self.sr)), 
-                    "pitch": float(pitch)
-                })
-                
+                if peak >= len(rms):
+                    continue
+                local_rms = float(np.max(rms[peak : min(len(rms), peak + 3)]))
+                if local_rms <= rms_threshold:
+                    continue
+
+                peak_idx = min(len(centroids) - 1, max(0, int(peak + 1)))
+                centroid_hz = float(centroids[peak_idx])
+                pitch_hz = centroid_hz
+
+                if f0_series is not None and peak_idx < len(f0_series):
+                    f0_val = float(f0_series[peak_idx])
+                    if np.isfinite(f0_val) and f0_val > 0:
+                        pitch_hz = f0_val
+
+                chroma_class = 0
+                chord_density = 1
+                if chroma is not None and peak_idx < chroma.shape[1]:
+                    col = chroma[:, peak_idx]
+                    chroma_class = int(np.argmax(col))
+                    active_bins = int(np.sum(col >= 0.65))
+                    chord_density = max(1, min(3, active_bins))
+
+                strength = float(min(1.0, max(0.0, np.max(onset_env[peak : min(len(onset_env), peak + 3)]) / max_env)))
+                tail_end = min(len(rms_harm), peak + 10)
+                harm_peak = float(rms_harm[min(len(rms_harm) - 1, peak + 1)]) if len(rms_harm) > 0 else local_rms
+                tail_rms = float(np.mean(rms_harm[peak + 1 : tail_end])) if peak + 1 < tail_end else 0.0
+                sustain_ratio = float(tail_rms / max(harm_peak, 1e-6))
+
+                onsets_with_pitch.append(
+                    {
+                        "time": float(librosa.frames_to_time(peak, sr=self.sr)),
+                        "pitch": pitch_hz,
+                        "centroid": centroid_hz,
+                        "chroma_class": chroma_class,
+                        "chord_density": chord_density,
+                        "strength": strength,
+                        "rms": local_rms,
+                        "sustain_ratio": sustain_ratio,
+                    }
+                )
+
             onsets_dict["default"] = onsets_with_pitch
 
         return onsets_dict
 
-    def quantize_time(self, time_secs: float, bpm: float, snap_fraction: float = 0.0625, ppq: int = 480) -> float:
-        """
-        Cuantiza un timestamp en segundos al tick más cercano de la rejilla (snap_fraction).
-        Por defecto snap_fraction = 0.0625 equivale a 1/16 (semicorcheas).
-        """
-        if time_secs < 0:
+    def quantize_time(
+        self, time_secs: float, bpm: float, snap_fraction: float = 0.0625, ppq: int = 480
+    ) -> float:
+        """Cuantiza un timestamp en segundos al tick más cercano de la rejilla."""
+        if time_secs < 0 or bpm <= 0:
             return 0.0
-        # Convertir tiempo físico (segundos) a beats
         beats = (time_secs * bpm) / 60.0
-        # Convertir beats a ticks MIDI
         ticks = beats * ppq
-        
-        # Tamaño de la rejilla de snap en ticks
         snap_ticks = (snap_fraction * 4) * ppq
         if snap_ticks <= 0:
             return time_secs
-            
-        # Cuantizar aproximando al tick más cercano de la rejilla
         quantized_tick = round(ticks / snap_ticks) * snap_ticks
-        
-        # Convertir de vuelta a segundos
         quantized_beats = quantized_tick / ppq
-        quantized_secs = (quantized_beats * 60.0) / bpm
-        return float(quantized_secs)
+        return float((quantized_beats * 60.0) / bpm)
 
-    def generate_midi_chart(self, tempo_data: Dict[str, Any], track_onsets: Dict[str, Dict[str, List[Any]]], output_path: str, snap_fraction: float = 0.0625, options: dict = None):
-        """
-        Genera un archivo MIDI multipista. Mapea categorías de batería a sus verdaderos MIDI pitches.
-        """
+    def generate_midi_chart(
+        self,
+        tempo_data: Dict[str, Any],
+        track_onsets: Dict[str, Dict[str, List[Any]]],
+        output_path: str,
+        snap_fraction: float = 0.0625,
+        options: dict | None = None,
+    ):
+        """Genera un archivo MIDI multipista cuantizado."""
         logger.info("Generating quantized MIDI chart with DSP mappings", output_path=output_path)
         options = options or {}
         bpm = float(options.get("bpm")) if options.get("bpm") else tempo_data["bpm"]
         pm = pretty_midi.PrettyMIDI(initial_tempo=bpm)
-        
+
         for track_name, onset_cats in track_onsets.items():
-            if track_name not in NOTE_MAPPINGS: continue
-                
+            if track_name not in NOTE_MAPPINGS:
+                continue
+
             instrument = pretty_midi.Instrument(program=0, name=track_name)
             mappings = NOTE_MAPPINGS[track_name].get("EXPERT", {})
-            
-            # Map DSP categories to MIDI pitches
-            category_to_pitch = {}
+
             if track_name == "PART DRUMS":
                 category_to_pitch = {
                     "kick": mappings.get("KICK", 96),
                     "snare": mappings.get("SNARE", 97),
                     "hihat": mappings.get("HIHAT", 98),
-                    "default": mappings.get("CYMBAL", 100)
+                    "tom": mappings.get("TOM1", 99),
+                    "crash": mappings.get("CYMBAL", 100),
+                    "default": mappings.get("CYMBAL", 100),
                 }
             else:
                 category_to_pitch = {"default": mappings.get("G", 96)}
-                
+
             for cat, onsets in onset_cats.items():
                 pitch = category_to_pitch.get(cat, mappings.get("G", 96))
                 for onset in onsets:
                     t_start_raw = onset["time"] if isinstance(onset, dict) else onset
                     t_start = self.quantize_time(t_start_raw, bpm, snap_fraction)
                     t_end = t_start + 0.12
-                    
-                    # For non-drums, randomly shift color just for visual variety in MIDI
                     if track_name != "PART DRUMS":
                         colors = list(mappings.values())
                         pitch = colors[int(t_start * 10) % len(colors)]
-                        
-                    note = pretty_midi.Note(velocity=100, pitch=pitch, start=t_start, end=t_end)
-                    instrument.notes.append(note)
-                    
+                    instrument.notes.append(pretty_midi.Note(velocity=100, pitch=pitch, start=t_start, end=t_end))
+
             pm.instruments.append(instrument)
-            
-        # Escribir archivo MIDI final
+
         pm.write(output_path)
         logger.info("MIDI chart successfully created and quantized", output_path=output_path)
 
-    def generate_frontend_notes(self, tempo_data: Dict[str, Any], track_onsets: Dict[str, Dict[str, List[Any]]], target_instrument: str, ticks_per_beat: int = 192, options: dict = None) -> List[Dict[str, Any]]:
+    def _calibrate_confidence(self, strength: float, rms_val: float) -> float:
+        """Produces calibrated confidence in [0.30, 0.99] so weak background events can be filtered."""
+        raw = 0.35 + 0.50 * min(1.0, max(0.0, strength)) + 0.14 * min(1.0, max(0.0, rms_val * 4.0))
+        return round(float(min(0.99, max(0.30, raw))), 2)
+
+    def resolve_genre_profile(
+        self,
+        genre: str | None,
+        y_stem: np.ndarray | None = None,
+        onset_times: list[float] | None = None,
+    ) -> Dict[str, Any]:
         """
-        Generates a JSON-serializable list of AI notes for the frontend using advanced rhythmic heuristics and Multi-Band DSP.
-        Supports Chords, Sustains, HOPOs, Taps, Open Notes, and complete Drum kit mapping.
+        Maps user-selected genre (or 'auto') to calibrated rhythmic/neural thresholds.
+        In 'auto' mode, classifies stem energy & transient density into metal/rock/pop/ballad.
         """
-        logger.info("Generating advanced AI JSON notes payload with Multi-Band DSP", instrument=target_instrument)
+        raw_genre = (genre or "").strip().lower()
+        if raw_genre and raw_genre != "auto":
+            for keywords, key in _GENRE_ALIASES:
+                if any(kw in raw_genre for kw in keywords):
+                    return {**GENRE_PROFILES[key], "auto_detected": False}
+
+        peaks_per_sec: float | None = None
+        if y_stem is not None and len(y_stem) > self.sr // 2:
+            duration_sec = max(0.5, len(y_stem) / float(self.sr))
+            onset_env = librosa.onset.onset_strength(y=y_stem, sr=self.sr, hop_length=512)
+            max_env = float(np.max(onset_env)) if len(onset_env) > 0 else 0.0
+            if max_env > 0:
+                norm_env = onset_env / max_env
+                peaks = librosa.util.peak_pick(
+                    norm_env,
+                    pre_max=3,
+                    post_max=3,
+                    pre_avg=6,
+                    post_avg=6,
+                    delta=0.14,
+                    wait=4,
+                )
+                peaks_per_sec = len(peaks) / duration_sec
+        elif onset_times and len(onset_times) >= 2:
+            span = max(0.5, float(onset_times[-1]) - float(onset_times[0]))
+            peaks_per_sec = len(onset_times) / span
+
+        if peaks_per_sec is None:
+            return {**GENRE_PROFILES["rock"], "auto_detected": True}
+
+        if peaks_per_sec >= 4.8:
+            chosen = "metal"
+        elif peaks_per_sec >= 2.9:
+            chosen = "rock"
+        elif peaks_per_sec >= 1.6:
+            chosen = "pop"
+        else:
+            chosen = "ballad"
+
+        logger.info(
+            "Auto-detected rhythmic genre profile",
+            chosen_genre=chosen,
+            peaks_per_sec=round(peaks_per_sec, 2),
+        )
+        return {**GENRE_PROFILES[chosen], "auto_detected": True}
+
+    def _seconds_to_tick_with_map(
+        self,
+        audio_sec: float,
+        audio_offset: float,
+        bpms: list[dict[str, Any]] | None,
+        ticks_per_beat: int,
+        fallback_bpm: float,
+    ) -> float:
+        """Converts audio seconds (shifted by chart offset) to exact tick using variable BPM map."""
+        target_seconds = max(0.0, float(audio_sec) + float(audio_offset))
+        if target_seconds <= 0.0:
+            return 0.0
+
+        normalized = sorted(
+            [
+                {
+                    "tick": max(0, int(b.get("tick", 0))),
+                    "bpm": float(b.get("bpm", fallback_bpm)) if float(b.get("bpm", 0)) > 0 else fallback_bpm,
+                }
+                for b in (bpms or [])
+            ],
+            key=lambda b: b["tick"],
+        )
+        if not normalized or normalized[0]["tick"] > 0:
+            normalized.insert(0, {"tick": 0, "bpm": fallback_bpm})
+
+        curr_secs = 0.0
+        curr_tick = 0.0
+        curr_bpm = normalized[0]["bpm"]
+        for i in range(1, len(normalized)):
+            nxt = normalized[i]
+            delta_ticks = nxt["tick"] - curr_tick
+            seg_secs = delta_ticks * (60.0 / (curr_bpm * ticks_per_beat))
+            if curr_secs + seg_secs >= target_seconds:
+                break
+            curr_secs += seg_secs
+            curr_tick = float(nxt["tick"])
+            curr_bpm = nxt["bpm"]
+
+        remaining = target_seconds - curr_secs
+        if remaining > 0.0:
+            curr_tick += remaining / (60.0 / (curr_bpm * ticks_per_beat))
+        return curr_tick
+
+    def _get_measure_beat_info(
+        self,
+        tick: int,
+        ticks_per_beat: int,
+        time_signatures: list[dict[str, Any]] | None,
+    ) -> tuple[float, float]:
+        """Returns `(beat_in_measure, beats_per_measure)` respecting active time signature."""
+        normalized_ts = sorted(
+            [
+                {
+                    "tick": max(0, int(t.get("tick", 0))),
+                    "numerator": max(1, int(t.get("numerator", 4))),
+                    "denominator": max(2, int(t.get("denominator", 4))),
+                }
+                for t in (time_signatures or [])
+            ],
+            key=lambda t: t["tick"],
+        )
+        if not normalized_ts or normalized_ts[0]["tick"] > 0:
+            normalized_ts.insert(0, {"tick": 0, "numerator": 4, "denominator": 4})
+
+        active = normalized_ts[0]
+        for seg in normalized_ts[1:]:
+            if tick >= seg["tick"]:
+                active = seg
+            else:
+                break
+
+        beat_ticks = max(1.0, ticks_per_beat * (4.0 / active["denominator"]))
+        beats_in_measure = float(active["numerator"])
+        measure_beat = ((tick - active["tick"]) / beat_ticks) % beats_in_measure
+        return measure_beat, beats_in_measure
+
+    def _adaptive_snap_tick(
+        self, raw_tick: float, ticks_per_beat: int, quantization: int = 16
+    ) -> tuple[int, int]:
+        """Snaps `raw_tick` to standard grid or triplet grid when quantization/fit calls for triplets."""
+        quant = max(4, int(quantization or 16))
+        binary_step = max(1, int(round(ticks_per_beat / 4)))
+        triplet_step = max(1, int(round(ticks_per_beat / 3)))
+        if quant in (12, 24, 48):
+            step = max(1, int(round(ticks_per_beat / (quant / 4.0))))
+            return max(0, int(round(raw_tick / step)) * step), step
+
+        bin_snapped = int(round(raw_tick / binary_step)) * binary_step
+        tri_snapped = int(round(raw_tick / triplet_step)) * triplet_step
+        bin_err = abs(raw_tick - bin_snapped)
+        tri_err = abs(raw_tick - tri_snapped)
+        if bin_err > (binary_step * 0.34) and (tri_err * 1.45) < bin_err:
+            return max(0, tri_snapped), triplet_step
+        return max(0, bin_snapped), binary_step
+
+    def _assign_melodic_lane(
+        self,
+        pitch_hz: float,
+        prev_pitch_hz: float | None,
+        prev_lane: int,
+        chroma_class: int,
+        max_lane: int,
+        target_instrument: str,
+        midi_pitch: int | None = None,
+        prev_midi_pitch: int | None = None,
+        riff_lane_memory: dict[int, int] | None = None,
+    ) -> int:
+        """Maps MIDI pitch / contour across lanes [0..max_lane] with riff consistency."""
+        if target_instrument == "vocals":
+            return 0
+
+        # Exact semitone contour + pitch-class memory when Basic Pitch MIDI pitch is known
+        if midi_pitch is not None and midi_pitch > 0:
+            if prev_midi_pitch is not None and prev_midi_pitch > 0:
+                semitone_diff = midi_pitch - prev_midi_pitch
+                if semitone_diff == 0:
+                    return prev_lane
+                if riff_lane_memory is not None and midi_pitch in riff_lane_memory and abs(semitone_diff) <= 7:
+                    return min(max_lane, max(0, riff_lane_memory[midi_pitch]))
+                if semitone_diff > 0:
+                    step = 2 if semitone_diff >= 5 else 1
+                    return min(max_lane, prev_lane + step)
+                step = 2 if semitone_diff <= -5 else 1
+                return max(0, prev_lane - step)
+
+            # Initial lane from MIDI note range
+            low_midi = 36 if target_instrument == "bass" else 48
+            high_midi = 60 if target_instrument == "bass" else 84
+            norm = (midi_pitch - low_midi) / max(12.0, float(high_midi - low_midi))
+            return int(min(max_lane, max(0, round(norm * max_lane))))
+
+        if prev_pitch_hz is not None and pitch_hz > 0 and prev_pitch_hz > 0:
+            ratio = pitch_hz / prev_pitch_hz
+            if ratio >= 1.07:
+                step = 2 if ratio >= 1.25 else 1
+                return min(max_lane, prev_lane + step)
+            if ratio <= 0.935:
+                step = 2 if ratio <= 0.8 else 1
+                return max(0, prev_lane - step)
+            return prev_lane
+
+        if chroma_class > 0:
+            return int(chroma_class % (max_lane + 1))
+
+        if pitch_hz > 0:
+            low_ref = 60.0 if target_instrument == "bass" else 130.0
+            high_ref = 350.0 if target_instrument == "bass" else 1600.0
+            norm = (np.log2(max(low_ref, pitch_hz)) - np.log2(low_ref)) / max(
+                0.5, np.log2(high_ref) - np.log2(low_ref)
+            )
+            return int(min(max_lane, max(0, round(norm * max_lane))))
+
+        return 0
+
+    def _build_whisper_vocal_notes(
+        self,
+        whisper_words: list[dict[str, Any]],
+        bpm: float,
+        bpms: list[dict[str, Any]] | None,
+        audio_offset: float,
+        quantization: int,
+        ticks_per_beat: int,
+    ) -> List[Dict[str, Any]]:
+        """Aligns Faster-Whisper word timestamps to chart ticks with Clone Hero phrase markers."""
+        notes: List[Dict[str, Any]] = []
+        last_tick = -1
+        for idx, item in enumerate(whisper_words):
+            t_secs = float(item.get("time", 0.0))
+            dur_secs = float(item.get("duration_sec", 0.2))
+            lyric = str(item.get("lyric", "")).strip()
+            if not lyric:
+                continue
+
+            raw_tick = self._seconds_to_tick_with_map(t_secs, audio_offset, bpms, ticks_per_beat, bpm)
+            tick, snap_step = self._adaptive_snap_tick(raw_tick, ticks_per_beat, quantization)
+            if tick <= last_tick:
+                tick = last_tick + max(24, snap_step // 2)
+
+            raw_end = self._seconds_to_tick_with_map(t_secs + dur_secs, audio_offset, bpms, ticks_per_beat, bpm)
+            duration = max(24, min(ticks_per_beat * 2, int(round(raw_end - tick))))
+            last_tick = tick
+
+            notes.append(
+                {
+                    "id": f"ai-voc-{idx}-{tick}",
+                    "tick": tick,
+                    "lane": 0,
+                    "confidence": float(item.get("confidence", 0.85)),
+                    "reason": f"Whisper IA: \"{lyric}\"",
+                    "duration": duration,
+                    "type": "strum",
+                    "lyric": lyric,
+                    "phraseStart": bool(item.get("phrase_start", False)),
+                    "phraseEnd": bool(item.get("phrase_end", False)),
+                }
+            )
+        return notes
+
+    def generate_frontend_notes(
+        self,
+        tempo_data: Dict[str, Any],
+        track_onsets: Dict[str, Dict[str, List[Any]]],
+        target_instrument: str,
+        ticks_per_beat: int = 192,
+        options: dict | None = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Generates AI note suggestions aligned to the frontend grid (supporting tempo maps,
+        time signatures, offset, triplet snapping, Basic Pitch MIDI chords, and Whisper lyrics).
+        """
+        logger.info("Generating advanced AI JSON notes payload", instrument=target_instrument)
         options = options or {}
-        # Prioritize frontend's static BPM to keep quantization perfectly aligned with the grid
-        bpm = float(options.get("bpm")) if options.get("bpm") else tempo_data.get("bpm", 120.0)
-        
+        bpm = float(options.get("bpm")) if options.get("bpm") else float(tempo_data.get("bpm", 120.0))
+        if bpm <= 0:
+            bpm = 120.0
+
+        bpms_map = options.get("bpms") if isinstance(options.get("bpms"), list) else None
+        ts_map = options.get("time_signatures") if isinstance(options.get("time_signatures"), list) else None
+        audio_offset = float(options.get("audio_offset") or 0.0)
+        quantization = int(options.get("quantization") or 16)
+        ticks_per_beat = int(options.get("ticks_per_beat", ticks_per_beat) or 192)
+
+        whisper_words = options.get("whisper_words")
+        if target_instrument == "vocals" and isinstance(whisper_words, list) and len(whisper_words) > 0:
+            vocal_notes = self._build_whisper_vocal_notes(
+                whisper_words, bpm, bpms_map, audio_offset, quantization, ticks_per_beat
+            )
+            if vocal_notes:
+                logger.info("Generated Whisper word-aligned vocal notes", count=len(vocal_notes))
+                return vocal_notes
+
+        difficulty = str(options.get("difficulty", "expert")).lower()
+        profile = DIFFICULTY_PROFILES.get(difficulty, DIFFICULTY_PROFILES["expert"])
+
         midi_track_map = {
-            "guitar": "PART GUITAR", "bass": "PART BASS", 
-            "drums": "PART DRUMS", "vocals": "PART VOCALS"
+            "guitar": "PART GUITAR",
+            "bass": "PART BASS",
+            "drums": "PART DRUMS",
+            "vocals": "PART VOCALS",
         }
         track_name = midi_track_map.get(target_instrument, "PART GUITAR")
         onset_cats = track_onsets.get(track_name, {"default": []})
-        
-        # Flatten and sort all onsets to iterate chronologically
-        flat_onsets = []
+
+        flat_onsets: List[Tuple[Any, str]] = []
         for cat, onsets in onset_cats.items():
             for onset in onsets:
                 flat_onsets.append((onset, cat))
-        
+
         flat_onsets.sort(key=lambda x: x[0]["time"] if isinstance(x[0], dict) else x[0])
-        
-        frontend_notes = []
+        if not flat_onsets:
+            return []
+
+        onset_times = [item[0]["time"] if isinstance(item[0], dict) else float(item[0]) for item in flat_onsets]
+        genre_profile = options.get("genre_profile")
+        if not isinstance(genre_profile, dict):
+            genre_profile = self.resolve_genre_profile(options.get("genre"), onset_times=onset_times)
+
+        base_snap_ticks = max(1, round(ticks_per_beat / 4))  # 1/16 note grid (48 ticks @ 192 TPB)
+        min_gap_ticks = max(base_snap_ticks, int(round(base_snap_ticks * float(profile["min_gap_mult"]))))
+        genre_scale = max(float(genre_profile.get("min_gap_mult_scale", 1.0)), float(profile.get("genre_gap_floor", 1.0)))
+        genre_gap_ticks = min(
+            ticks_per_beat * 2,
+            max(min_gap_ticks, int(round(min_gap_ticks * genre_scale))),
+        )
+        if profile.get("allow_bursts", False):
+            burst_strength_floor = min(
+                0.96, float(genre_profile.get("burst_strength_floor", 0.55)) + float(profile.get("burst_bias", 0.0))
+            )
+        else:
+            burst_strength_floor = 999.0
+        max_lane = int(profile["max_lane"])
+
+        sensitivity = max(10.0, min(100.0, float(options.get("sensitivity", 60.0))))
+        # Lower sensitivity (< 60) strictly raises minimum strength gate
+        sens_bias = (60.0 - sensitivity) / 320.0  # -0.125 @ 100% .. +0.156 @ 10%
+        strength_floor = max(
+            0.05,
+            min(
+                0.75,
+                float(profile["strength_floor"]) + float(genre_profile.get("strength_floor_bias", 0.0)) + sens_bias,
+            ),
+        )
+
+        # Relative track noise gate: combines genre baseline with difficulty selectivity
+        if target_instrument in ("guitar", "bass"):
+            strengths = [float(item[0].get("strength", 0.75)) if isinstance(item[0], dict) else 0.75 for item in flat_onsets]
+            ref_strength = float(np.percentile(strengths, 80)) if strengths else 0.0
+            rel_gate = min(0.85, float(genre_profile.get("rms_rel_gate", 0.25)) + float(profile.get("rel_gate_add", 0.0)))
+            strength_floor = max(strength_floor, min(0.70, ref_strength * rel_gate))
+
+        frontend_notes: List[Dict[str, Any]] = []
+        occupied_cells: set[Tuple[int, int]] = set()
+        open_ticks: set[int] = set()
         last_tick = -9999
-        
-        for i, onset_item in enumerate(flat_onsets):
-            cat = onset_item[1]
-            onset_data = onset_item[0]
+        prev_pitch_hz: float | None = None
+        prev_midi_pitch: int | None = None
+        prev_lane = 1
+        last_phrase_end_tick = -9999
+        riff_lane_memory: dict[int, int] = {}
+
+        for i, (onset_data, cat) in enumerate(flat_onsets):
             if isinstance(onset_data, dict):
-                t_secs = onset_data["time"]
-                pitch_hz = onset_data.get("pitch", 0.0)
+                t_secs = float(onset_data["time"])
+                pitch_hz = float(onset_data.get("pitch", 0.0))
+                centroid_hz = float(onset_data.get("centroid", pitch_hz))
+                chroma_class = int(onset_data.get("chroma_class", 0))
+                chord_density = int(onset_data.get("chord_density", 1))
+                strength = float(onset_data.get("strength", 0.75))
+                rms_val = float(onset_data.get("rms", 0.1))
+                sustain_ratio = float(onset_data.get("sustain_ratio", 0.0))
+                midi_pitch = int(onset_data["midi_pitch"]) if onset_data.get("midi_pitch") is not None else None
+                midi_pitches = onset_data.get("midi_pitches") if isinstance(onset_data.get("midi_pitches"), list) else None
+                duration_sec = float(onset_data.get("duration_sec", 0.0))
+                source_tag = str(onset_data.get("source", "dsp"))
             else:
-                t_secs = onset_data
+                t_secs = float(onset_data)
                 pitch_hz = 0.0
-                
-            # --- DYNAMIC COMPLEXITY (SLIDING WINDOW DENSITY) ---
-            window_size = 2.0 # +/- 2 seconds
-            density_count = 0
-            for other_item in flat_onsets:
-                other_t = other_item[0]["time"] if isinstance(other_item[0], dict) else other_item[0]
-                if abs(other_t - t_secs) <= window_size:
-                    density_count += 1
-                    
-            # Map density to a local complexity score (10.0 to 100.0)
+                centroid_hz = 0.0
+                chroma_class = 0
+                chord_density = 1
+                strength = 0.75
+                rms_val = 0.1
+                sustain_ratio = 0.0
+                midi_pitch = None
+                midi_pitches = None
+                duration_sec = 0.0
+                source_tag = "dsp"
+
+            if strength < strength_floor:
+                continue
+
+            # O(log N) sliding window density (+/- 2.0 seconds)
+            left_idx = bisect_left(onset_times, t_secs - 2.0)
+            right_idx = bisect_right(onset_times, t_secs + 2.0)
+            density_count = right_idx - left_idx
             local_complexity = min(100.0, max(10.0, (density_count / 15.0) * 100.0))
-                
-            # Calculate absolute tick
-            beat = (t_secs * bpm) / 60.0
-            raw_tick = int(round(beat * ticks_per_beat))
-            
-            # Snap to 1/16th notes (48 ticks at 192 ticks per beat)
-            snap_ticks = 48
-            tick = int(round(raw_tick / snap_ticks)) * snap_ticks
-            
-            # Calculate deltas to determine note speed/density
+
+            raw_tick = self._seconds_to_tick_with_map(t_secs, audio_offset, bpms_map, ticks_per_beat, bpm)
+            tick, snap_ticks = self._adaptive_snap_tick(raw_tick, ticks_per_beat, quantization)
+
             delta_ticks_prev = tick - last_tick if last_tick != -9999 else 9999
-            
-            
-            next_t_secs = flat_onsets[i+1][0] if i < len(flat_onsets) - 1 else flat_onsets[-1][0]
-            if isinstance(next_t_secs, dict):
-                next_t_secs = next_t_secs["time"]
-                
-            next_raw_tick = int(round(((next_t_secs * bpm) / 60.0) * ticks_per_beat))
-            delta_ticks_next = (int(round(next_raw_tick / snap_ticks)) * snap_ticks) - tick if i < len(flat_onsets) - 1 else 9999
-            
-            beat_index = tick / ticks_per_beat
-            measure_beat = beat_index % 4.0 # 0.0 to 3.99 in 4/4 time
-            
-            notes_to_add = []
-            confidence = 0.85
-            
-            if target_instrument == "drums":
-                # --- DRUMS TRUE DSP MAPPING ---
-                if cat == "kick":
-                    notes_to_add.append((0, "kick_pedal", "Bombo (Detección DSP Baja Frecuencia)", 0))
-                elif cat == "snare":
-                    notes_to_add.append((1, "strum", "Caja/Tarola (Detección DSP Frecuencia Media)", 0))
-                elif cat == "hihat":
-                    notes_to_add.append((2, "strum", "Hi-Hat/Platillo (Detección DSP Alta Frecuencia)", 0))
-                else:
-                    # Fallback for crashes/toms based on density
-                    if delta_ticks_prev <= 48 and delta_ticks_next > 96:
-                        notes_to_add.append((4, "strum", "Crash Cymbal (Heurística de Remate)", 0))
-                    else:
-                        notes_to_add.append((3, "strum", "Tom Medio (Fallback DSP)", 0))
+            if target_instrument != "drums" and delta_ticks_prev != 0:
+                if delta_ticks_prev < min_gap_ticks:
+                    continue
+                if delta_ticks_prev < genre_gap_ticks and strength < burst_strength_floor:
+                    continue
+
+            if i < len(onset_times) - 1:
+                next_raw_tick = self._seconds_to_tick_with_map(
+                    onset_times[i + 1], audio_offset, bpms_map, ticks_per_beat, bpm
+                )
+                next_snapped, _ = self._adaptive_snap_tick(next_raw_tick, ticks_per_beat, quantization)
+                delta_ticks_next = max(0, next_snapped - tick)
             else:
-                # Skip exact duplicates on same tick for guitar to avoid overlapping
+                delta_ticks_next = 9999
+
+            measure_beat, _ = self._get_measure_beat_info(tick, ticks_per_beat, ts_map)
+            beat_num = int(tick // max(1, ticks_per_beat))
+            confidence = self._calibrate_confidence(strength, rms_val)
+            notes_to_add: List[Tuple[int, str, str, int]] = []
+
+            if target_instrument == "drums":
+                if cat == "kick":
+                    notes_to_add.append((0, "kick_pedal", "Bombo (DSP Baja Frecuencia)", 0))
+                elif cat == "snare":
+                    notes_to_add.append((1, "strum", "Caja/Tarola (DSP Media Frecuencia)", 0))
+                elif cat == "tom" and max_lane >= 3:
+                    notes_to_add.append((3, "strum", "Tom (DSP Media-Alta)", 0))
+                elif cat == "crash" and max_lane >= 4:
+                    notes_to_add.append((4, "strum", "Crash Cymbal (Acento Alta Frecuencia)", 0))
+                else:
+                    drum_lane = min(max_lane, 2)
+                    notes_to_add.append((drum_lane, "strum", "Hi-Hat/Platillo (DSP Alta Frecuencia)", 0))
+            else:
                 if delta_ticks_prev == 0:
                     continue
-                    
-                # --- GUITAR / BASS ADVANCED MAPPING ---
-                if pitch_hz > 0:
-                    if target_instrument == "bass":
-                        if pitch_hz < 300: lane = 0
-                        elif pitch_hz < 500: lane = 1
-                        elif pitch_hz < 700: lane = 2
-                        elif pitch_hz < 900: lane = 3
-                        else: lane = 4
-                    else:
-                        if pitch_hz < 1000: lane = 0
-                        elif pitch_hz < 1800: lane = 1
-                        elif pitch_hz < 2600: lane = 2
-                        elif pitch_hz < 3500: lane = 3
-                        else: lane = 4
-                else:
-                    lane = int((tick / snap_ticks * 3 + 1) % 5)
-                    
+
+                if delta_ticks_prev > ticks_per_beat * 4:
+                    riff_lane_memory.clear()
+
+                lane = self._assign_melodic_lane(
+                    pitch_hz,
+                    prev_pitch_hz,
+                    prev_lane,
+                    chroma_class,
+                    max_lane,
+                    target_instrument,
+                    midi_pitch=midi_pitch,
+                    prev_midi_pitch=prev_midi_pitch,
+                    riff_lane_memory=riff_lane_memory,
+                )
+                if midi_pitch is not None:
+                    riff_lane_memory[midi_pitch] = lane
+                    prev_midi_pitch = midi_pitch
+                prev_pitch_hz = pitch_hz if pitch_hz > 0 else prev_pitch_hz
+                prev_lane = lane
+
                 note_type = "strum"
                 duration = 0
-                reason = f"Nota de Rasgueo (Pitch: {int(pitch_hz)}Hz)" if pitch_hz > 0 else "Nota de Rasgueo Básica"
-                
-                # 1. HOPOs & Taps (Velocidad)
-                if delta_ticks_prev <= 48 and local_complexity >= 30:
+                if source_tag == "basic_pitch" and midi_pitch is not None:
+                    reason = f"Basic Pitch (MIDI {midi_pitch} · {int(pitch_hz)} Hz)"
+                else:
+                    reason = f"Rasgueo ({int(pitch_hz)} Hz)" if pitch_hz > 0 else "Rasgueo rítmico"
+
+                # HOPO & Tap (fast passages within 1/16 or 1/8)
+                if (
+                    profile["allow_tap"]
+                    and genre_profile.get("allow_tap", True)
+                    and delta_ticks_prev <= snap_ticks
+                    and local_complexity >= 65
+                ):
+                    note_type = "tap"
+                    reason = "Tap/Slider (Pasaje rápido)"
+                elif profile["allow_hopo"] and delta_ticks_prev <= snap_ticks * 2 and local_complexity >= 30:
                     note_type = "hopo"
-                    reason = "HOPO (Ligado Rápido)"
-                    if delta_ticks_prev <= 24 and local_complexity >= 70:
-                        note_type = "tap"
-                        reason = "Tap/Slider (Trino o Shredding)"
-                
-                # 2. Sustains (Notas Largas)
-                if delta_ticks_next >= 192 and (measure_beat < 0.25 or measure_beat % 1.0 < 0.25) and local_complexity >= 40:
-                    # Larga duración hasta la siguiente nota
-                    duration = min(delta_ticks_next - 48, 192 * 2) # Máximo 2 compases
-                    if duration > 0:
-                        reason = "Sustain (Vibrato o nota final)"
-                
+                    reason = "HOPO (Ligado rápido)"
+
+                # Sustain: use exact neural note end time when Basic Pitch provides it, else RMS tail
+                if target_instrument != "vocals" and delta_ticks_next >= ticks_per_beat:
+                    if source_tag == "basic_pitch" and duration_sec >= 0.35:
+                        end_raw = self._seconds_to_tick_with_map(
+                            t_secs + duration_sec, audio_offset, bpms_map, ticks_per_beat, bpm
+                        )
+                        cand_dur = int(round((end_raw - tick) / snap_ticks)) * snap_ticks
+                        duration = max(0, min(delta_ticks_next - snap_ticks, cand_dur, ticks_per_beat * 4))
+                    elif sustain_ratio >= 0.42 and strength >= 0.35:
+                        duration = max(0, min(delta_ticks_next - snap_ticks, ticks_per_beat * 4))
+                    if duration > 0 and source_tag != "basic_pitch":
+                        reason = "Sustain (Nota sostenida)"
+                elif target_instrument == "vocals" and delta_ticks_next >= snap_ticks * 2:
+                    duration = min(delta_ticks_next - snap_ticks, ticks_per_beat)
+
                 notes_to_add.append((lane, note_type, reason, duration))
-                
-                # 3. Acordes (Chords)
-                if (measure_beat < 0.25) and note_type == "strum" and local_complexity >= 50:
-                    chord_lane = (lane + 1) % 5
-                    notes_to_add.append((chord_lane, note_type, "Acorde Doble (Acento de compás)", duration))
-                    
-                    if measure_beat == 0 and beat_index > 16 and local_complexity >= 80:
-                        chord_lane_3 = (lane + 3) % 5
-                        notes_to_add.append((chord_lane_3, note_type, "Acorde Triple (Power Chord explosivo)", duration))
-                
-                # 4. Notas Abiertas (Open Notes - Metalcore)
-                if target_instrument == "guitar" and delta_ticks_prev <= 96 and delta_ticks_next <= 96 and measure_beat % 0.5 < 0.1:
-                    if len(notes_to_add) > 0 and note_type == "strum":
-                        notes_to_add[0] = (7, "open", "Open Note (Palm Mute de Metalcore)", notes_to_add[0][3])
-            
-            for (l, n_type, r, d) in notes_to_add:
-                # Deduplicate exact lane/tick
-                if not any(n["tick"] == tick and n["lane"] == l for n in frontend_notes):
-                    frontend_notes.append({
-                        "id": f"ai-gen-{int(beat)}-{tick}-{l}-{n_type}",
+
+                # Ergonomic harmonic chords without 4 -> 0 wrap-around
+                is_neural_chord = bool(midi_pitches and len(midi_pitches) >= 2)
+                allow_dense_chords = bool(genre_profile.get("allow_dense_chords", True))
+                want_two = is_neural_chord or (
+                    allow_dense_chords and (chord_density >= 2 or (measure_beat < 0.25 and local_complexity >= 50))
+                )
+                effective_chord_cap = min(
+                    int(profile.get("max_chord_size", 2)),
+                    int(genre_profile.get("max_chord_cap", 3)),
+                )
+                if (
+                    target_instrument != "vocals"
+                    and profile["allow_chords"]
+                    and note_type == "strum"
+                    and want_two
+                    and (difficulty != "medium" or measure_beat < 0.25 or strength >= 0.78)
+                ):
+                    chord_lane = lane + 1 if lane + 1 <= max_lane else max(0, lane - 1)
+                    if chord_lane != lane:
+                        notes_to_add.append((chord_lane, note_type, "Acorde Armónico (2 notas)", duration))
+
+                    want_three = (midi_pitches and len(midi_pitches) >= 3) or (
+                        allow_dense_chords and chord_density >= 3 and measure_beat == 0 and local_complexity >= 75
+                    )
+                    if effective_chord_cap >= 3 and want_three and max_lane >= 3:
+                        chord_lane_3 = lane + 2 if lane + 2 <= max_lane else max(0, lane - 2)
+                        if chord_lane_3 not in (lane, chord_lane):
+                            notes_to_add.append((chord_lane_3, note_type, "Power Chord (3 notas)", duration))
+
+                # Open Notes only on heavy low-centroid downbeats
+                if (
+                    target_instrument == "guitar"
+                    and profile["allow_open"]
+                    and note_type == "strum"
+                    and centroid_hz > 0
+                    and centroid_hz < 950
+                    and strength >= 0.72
+                    and measure_beat % 1.0 < 0.1
+                    and delta_ticks_prev <= snap_ticks * 2
+                ):
+                    notes_to_add = [(7, "open", "Open Note (Grave acentuado)", duration)]
+
+            # Star Power / Solo phrases on high-energy sections (non-overlapping)
+            if (
+                profile["allow_phrases"]
+                and target_instrument in ("guitar", "bass", "drums")
+                and tick - last_phrase_end_tick >= ticks_per_beat * 8
+                and measure_beat == 0
+                and strength >= 0.75
+            ):
+                if local_complexity >= 80 and target_instrument != "bass":
+                    phrase_dur = ticks_per_beat * 4
+                    notes_to_add.append((0, "solo", "Sección de Solo (Alta densidad)", phrase_dur))
+                    last_phrase_end_tick = tick + phrase_dur
+                elif local_complexity >= 55:
+                    phrase_dur = ticks_per_beat * 2
+                    notes_to_add.append((0, "star_power", "Frase Star Power (Energía)", phrase_dur))
+                    last_phrase_end_tick = tick + phrase_dur
+
+            for l, n_type, r, d in notes_to_add:
+                is_phrase = n_type in ("star_power", "solo")
+                if not is_phrase:
+                    if l == 7 and any(t == tick for (t, _) in occupied_cells):
+                        continue
+                    if l != 7 and tick in open_ticks:
+                        continue
+                    if (tick, l) in occupied_cells:
+                        continue
+                    occupied_cells.add((tick, l))
+                    if l == 7:
+                        open_ticks.add(tick)
+
+                frontend_notes.append(
+                    {
+                        "id": f"ai-gen-{beat_num}-{tick}-{l}-{n_type}",
                         "tick": tick,
                         "lane": l,
                         "confidence": confidence,
                         "reason": r,
                         "duration": d,
-                        "type": n_type
-                    })
+                        "type": n_type,
+                    }
+                )
             last_tick = tick
-                
-        logger.info("Generated advanced notes successfully", count=len(frontend_notes))
+
+        logger.info("Generated advanced notes successfully", count=len(frontend_notes), difficulty=difficulty)
         return frontend_notes
 
+    @staticmethod
+    def convert_to_ogg(source_path: str, dest_ogg_path: str) -> None:
+        """Converts audio to real OGG Vorbis via ffmpeg or soundfile/librosa fallback."""
+        import soundfile as sf
 
-    def separate_stems_mock(self, file_path: str, output_dir: str, target_instrument: str = None) -> Dict[str, str]:
-        """
-        Extracts vocal, drums, bass, and other components.
-        If meta-demucs is installed in the local path, it dynamically runs neural separation.
-        Otherwise, it falls back to a high-fidelity FFT brick-wall frequency filter.
-        """
-        os.makedirs(output_dir, exist_ok=True)
-        
-        stems = {
-            "vocals": os.path.join(output_dir, "vocals.wav"),
-            "drums": os.path.join(output_dir, "drums.wav"),
-            "bass": os.path.join(output_dir, "bass.wav"),
-            "guitar": os.path.join(output_dir, "guitar.wav")
-        }
-        
-        import shutil
-        import subprocess
-        
-        # Detect if Demucs CLI tool is installed locally
-        demucs_path = shutil.which("demucs")
-        if demucs_path:
-            logger.info("Demucs CLI detected locally! Running real neural network Music Source Separation...", command=demucs_path)
-            # Run Demucs CLI: model htdemucs (Hybrid Transformer)
-            # Save into output_dir and enforce simple output filenames
-            cmd = [
-                demucs_path,
-                "-n", "htdemucs",
-                "-o", output_dir,
-                file_path
-            ]
-            logger.info("Executing Demucs command", cmd=" ".join(cmd))
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            if result.returncode != 0:
-                raise Exception(f"Demucs process failed with exit code {result.returncode}:\n{result.stderr[-500:]}")
-            
-            # Demucs nests output files in: {output_dir}/htdemucs/{input_filename_without_ext}/{stem}.wav
-            filename_without_ext = os.path.splitext(os.path.basename(file_path))[0]
-            demucs_nested_dir = os.path.join(output_dir, "htdemucs", filename_without_ext)
-            
-            if os.path.exists(demucs_nested_dir):
-                logger.info("Demucs completed successfully. Moving files to align with API expectation...")
-                import shutil as file_shutil
-                for stem_name in ["vocals", "drums", "bass", "other"]:
-                    src = os.path.join(demucs_nested_dir, f"{stem_name}.wav")
-                    # Map 'other' to 'guitar' for Clone Hero charts standard compatibility
-                    dest_name = "guitar" if stem_name == "other" else stem_name
-                    dest = os.path.join(output_dir, f"{dest_name}.wav")
-                    if os.path.exists(src):
-                        if os.path.exists(dest):
-                            os.remove(dest)
-                        file_shutil.move(src, dest)
-                        
-                logger.info("Neural separation stems successfully loaded and aligned!")
+        ffmpeg_exe = shutil.which("ffmpeg")
+        if ffmpeg_exe:
+            try:
+                subprocess.run(
+                    [ffmpeg_exe, "-y", "-i", source_path, "-codec:a", "libvorbis", "-qscale:a", "5", dest_ogg_path],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                return
+            except Exception as ffmpeg_err:
+                logger.warn("ffmpeg conversion failed, trying soundfile Vorbis", error=str(ffmpeg_err))
+
+        try:
+            try:
+                data, sr = sf.read(source_path, dtype="float32", always_2d=True)
+            except Exception:
+                y, sr = librosa.load(source_path, sr=None, mono=False)
+                arr = np.asarray(y, dtype=np.float32)
+                data = arr[:, None] if arr.ndim == 1 else arr.T
+
+            channels = data.shape[1] if data.ndim == 2 else 1
+            chunk_frames = 65536
+            with sf.SoundFile(
+                dest_ogg_path,
+                mode="w",
+                samplerate=int(sr),
+                channels=channels,
+                format="OGG",
+                subtype="VORBIS",
+            ) as ogg_file:
+                for start in range(0, len(data), chunk_frames):
+                    ogg_file.write(np.ascontiguousarray(data[start : start + chunk_frames]))
+        except Exception as sf_err:
+            logger.warn("OGG Vorbis encoding failed, copying original audio", error=str(sf_err))
+            shutil.copy(source_path, dest_ogg_path)
+
+    @staticmethod
+    def find_demucs_executable() -> str | None:
+        """Finds demucs CLI on PATH or alongside the active Python executable."""
+        found = shutil.which("demucs")
+        if found:
+            return found
+        scripts_dir = os.path.dirname(sys.executable)
+        for name in ("demucs.exe", "demucs"):
+            candidate = os.path.join(scripts_dir, name)
+            if os.path.isfile(candidate):
+                return candidate
+        return None
+
+    def _collect_demucs_stems(self, demucs_nested_dir: str, output_dir: str) -> Dict[str, str]:
+        """Collects htdemucs_6s stems (preserving isolated guitar.wav) and mixes piano+other into backing.wav."""
+        import soundfile as sf
+
+        stems: Dict[str, str] = {}
+        direct_stems = ["vocals", "drums", "bass", "guitar"]
+        has_dedicated_guitar = os.path.exists(os.path.join(demucs_nested_dir, "guitar.wav"))
+
+        for stem_name in direct_stems:
+            src = os.path.join(demucs_nested_dir, f"{stem_name}.wav")
+            if not os.path.exists(src) and stem_name == "guitar" and not has_dedicated_guitar:
+                src = os.path.join(demucs_nested_dir, "other.wav")
+            if os.path.exists(src):
+                dest = os.path.join(output_dir, f"{stem_name}.wav")
+                if os.path.exists(dest):
+                    os.remove(dest)
+                shutil.move(src, dest)
+                stems[stem_name] = dest
+
+        # Combine remaining accompaniment stems (piano + other) into backing.wav for 6-stem models
+        backing_sources = [
+            os.path.join(demucs_nested_dir, name)
+            for name in ("piano.wav", "other.wav")
+            if os.path.exists(os.path.join(demucs_nested_dir, name))
+        ]
+        if backing_sources:
+            backing_dest = os.path.join(output_dir, "backing.wav")
+            if len(backing_sources) == 1:
+                if os.path.exists(backing_dest):
+                    os.remove(backing_dest)
+                shutil.move(backing_sources[0], backing_dest)
             else:
-                raise Exception(f"Demucs completed but output directory {demucs_nested_dir} not found.")
-        else:
-            raise Exception("Demucs CLI not found. Neural separation is strictly required and FFT fallback has been disabled.")
+                arrays = []
+                sr_out = self.sr
+                for path in backing_sources:
+                    data, sr_file = sf.read(path, dtype="float32")
+                    sr_out = sr_file
+                    arrays.append(data)
+                max_len = max(arr.shape[0] for arr in arrays)
+                channels = max(arr.shape[1] if arr.ndim > 1 else 1 for arr in arrays)
+                mixed = np.zeros((max_len, channels), dtype=np.float32)
+                for arr in arrays:
+                    if arr.ndim == 1:
+                        arr_2d = np.repeat(arr[:, None], channels, axis=1)
+                    else:
+                        arr_2d = arr
+                    mixed[: arr_2d.shape[0], : arr_2d.shape[1]] += arr_2d
+                mixed = np.clip(mixed, -1.0, 1.0)
+                sf.write(backing_dest, mixed, sr_out)
+                for path in backing_sources:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+            stems["backing"] = backing_dest
 
-        # Generate song.ogg for Clone Hero folder
+        return stems
+
+    def separate_stems_mock(
+        self,
+        file_path: str,
+        output_dir: str,
+        target_instrument: str | None = None,
+        model_name: str = "htdemucs_6s",
+    ) -> Dict[str, str]:
+        """Runs Demucs 6-stem neural separation (htdemucs_6s) and creates song.ogg."""
+        os.makedirs(output_dir, exist_ok=True)
+
+        demucs_path = self.find_demucs_executable()
+        if not demucs_path:
+            raise RuntimeError("Demucs CLI no encontrado en el entorno.")
+
+        abs_input = os.path.abspath(file_path)
+        abs_output = os.path.abspath(output_dir)
+        backend_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+
+        logger.info("Demucs CLI detected! Running 6-stem separation...", command=demucs_path, model=model_name)
+        cmd = [
+            sys.executable,
+            "-m",
+            "app.modules.audio_processor.demucs_runner",
+            "-n",
+            model_name,
+            "-o",
+            abs_output,
+            abs_input,
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd=backend_root)
+        if result.returncode != 0:
+            combined = f"{result.stdout or ''}\n{result.stderr or ''}"
+            meaningful = [
+                line.strip()
+                for line in combined.splitlines()
+                if line.strip() and "MB/s]" not in line and "%|" not in line
+            ]
+            tail = " | ".join(meaningful[-8:]) if meaningful else combined[-500:]
+            raise RuntimeError(f"Demucs falló (código {result.returncode}): {tail[-500:]}")
+
+        filename_without_ext = os.path.splitext(os.path.basename(file_path))[0]
+        demucs_nested_dir = os.path.join(output_dir, model_name, filename_without_ext)
+        if not os.path.exists(demucs_nested_dir):
+            raise RuntimeError(f"Demucs completó pero no se encontró el directorio {demucs_nested_dir}.")
+
+        stems = self._collect_demucs_stems(demucs_nested_dir, output_dir)
+
         song_ogg_path = os.path.join(output_dir, "song.ogg")
         if not os.path.exists(song_ogg_path):
-            logger.info("Converting master track to song.ogg using FFmpeg")
-            cmd = ["ffmpeg", "-y", "-i", file_path, "-codec:a", "libvorbis", "-qscale:a", "5", song_ogg_path]
-            subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                
+            self.convert_to_ogg(file_path, song_ogg_path)
+
+        stems["song"] = song_ogg_path
         return stems

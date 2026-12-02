@@ -13,6 +13,7 @@ temp/
 # Archivos que se crean dinámicamente con el uso de la app (Subidas de usuarios)
 storage/input/
 storage/output/
+storage/cache/
 !storage/input/.gitkeep
 !storage/output/.gitkeep
 

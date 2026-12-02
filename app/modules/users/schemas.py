@@ -1,5 +1,5 @@
 from uuid import UUID
-from pydantic import BaseModel, EmailStr, ConfigDict
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 # Token schemas
 class Token(BaseModel):
@@ -15,8 +15,9 @@ class UserBase(BaseModel):
     is_active: bool = True
     role: str = "user"
 
-class UserCreate(UserBase):
-    password: str
+class UserCreate(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
 
 class UserResponse(UserBase):
     id: UUID

@@ -13,7 +13,7 @@ celery>=5.4.0
 redis>=5.0.4
 
 # Security
-passlib[bcrypt]>=1.7.4
+bcrypt>=4.0.0
 python-jose[cryptography]>=3.3.0
 python-multipart>=0.0.9
 
@@ -32,3 +32,9 @@ scipy>=1.11.0
 # S3 Client
 boto3>=1.34.110
 torchcodec
+
+# Neural Audio / Lyrics Inference (Basic Pitch ONNX requires `--no-deps basic-pitch` on Python 3.13+)
+faster-whisper>=1.1.0
+onnxruntime>=1.20.0
+resampy>=0.4.2
+mir-eval>=0.7

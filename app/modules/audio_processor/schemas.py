@@ -27,6 +27,8 @@ class ProcessingJobBase(BaseModel):
 class ProcessingJobCreate(ProcessingJobBase):
     project_id: UUID | None = None
     task_id_uuid: UUID | None = None
+    master_asset_id: UUID | None = None
+    stem_asset_id: UUID | None = None
 
 class ProcessingJobResponse(ProcessingJobBase):
     id: UUID
