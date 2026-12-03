@@ -1,12 +1,20 @@
+import asyncio
+import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from app.api.v1.audio import _assert_job_ownership, validate_audio_magic_bytes
+from app.api.v1.audio import (
+    _assert_job_ownership,
+    _resolve_asset_path,
+    validate_audio_magic_bytes,
+    validate_storage_path,
+)
 from app.core.security import get_password_hash, verify_password
 from app.main import app
 from app.modules.users.schemas import UserCreate
@@ -95,6 +103,62 @@ class SecurityAndValidationTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as ctx:
                 _assert_job_ownership(foreign_job, owner)
             self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_validate_storage_path_blocks_traversal_and_external_paths(self):
+        for bad_path in ("", "../.env", "storage", "storage/../app/main.py", "/etc/passwd", "C:\\Windows\\System32\\cmd.exe"):
+            with self.assertRaises(HTTPException) as ctx:
+                validate_storage_path(bad_path)
+            self.assertEqual(ctx.exception.status_code, 400)
+
+        safe = validate_storage_path(os.path.join("storage", "input", "song_123.wav"))
+        self.assertTrue(safe.startswith(os.path.realpath("storage")))
+
+    def test_resolve_asset_path_rejects_missing_asset_and_cross_project_without_fallback(self):
+        owner = SimpleNamespace(id=uuid.uuid4())
+        proj_a = uuid.uuid4()
+        proj_b = uuid.uuid4()
+        missing_id = uuid.uuid4()
+
+        # Requested asset points to nonexistent file -> 404 (no fallback to user's other songs)
+        missing_asset = SimpleNamespace(
+            id=missing_id,
+            owner_id=owner.id,
+            project_id=proj_a,
+            asset_type="master_track",
+            s3_key=os.path.join("storage", "input", f"does_not_exist_{missing_id}.wav"),
+        )
+        db = MagicMock()
+        db.get = AsyncMock(return_value=missing_asset)
+
+        with self.assertRaises(HTTPException) as ctx_missing:
+            asyncio.run(_resolve_asset_path(db, owner, missing_id, "master_track", project_id=proj_a))
+        self.assertEqual(ctx_missing.exception.status_code, 404)
+
+        # Asset belonging to Project A requested while processing Project B -> 403
+        with self.assertRaises(HTTPException) as ctx_cross:
+            asyncio.run(_resolve_asset_path(db, owner, missing_id, "master_track", project_id=proj_b))
+        self.assertEqual(ctx_cross.exception.status_code, 403)
+
+        # Unscoped request with no project_id & no asset_id returns None (no cross-project lookup)
+        res_unscoped = asyncio.run(_resolve_asset_path(db, owner, None, "master_track", project_id=None))
+        self.assertIsNone(res_unscoped)
+
+    def test_worker_fails_explicitly_when_master_audio_missing(self):
+        from app.modules.audio_processor.tasks import process_audio_asset
+
+        fake_job_id = str(uuid.uuid4())
+        with patch("app.modules.audio_processor.tasks.update_job_status", new_callable=AsyncMock) as mock_update:
+            with self.assertRaises(FileNotFoundError):
+                process_audio_asset.run(
+                    fake_job_id,
+                    None,
+                    "storage/input/missing.wav",
+                    "midi_generation:guitar",
+                    {"master_path": "storage/input/nonexistent_track_xyz.wav"},
+                )
+            # Second status update marks job as failed
+            statuses = [call.args[1] for call in mock_update.call_args_list]
+            self.assertIn("failed", statuses)
 
 
 if __name__ == "__main__":

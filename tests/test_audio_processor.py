@@ -152,6 +152,45 @@ class AudioProcessorTests(unittest.TestCase):
                 magic = f.read(4)
             self.assertEqual(magic, b"OggS")
 
+    def test_convert_to_wav_transcodes_non_wav_and_ogg_raises_on_failure(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_ogg = os.path.join(tmpdir, "stem_source.ogg")
+            out_wav = os.path.join(tmpdir, "guitar.wav")
+            sr = 22050
+            t = np.linspace(0, 1.0, sr, endpoint=False)
+            sig = (0.3 * np.sin(2 * np.pi * 330 * t)).astype(np.float32)
+            sf.write(src_ogg, sig, sr, format="OGG", subtype="VORBIS")
+
+            # Transcode OGG -> genuine RIFF/WAVE WAV
+            self.processor.convert_to_wav(src_ogg, out_wav)
+            with open(out_wav, "rb") as f:
+                header = f.read(12)
+            self.assertTrue(header.startswith(b"RIFF") and header[8:12] == b"WAVE")
+
+            # Transcode MP3 fallback via librosa.load -> genuine RIFF/WAVE WAV
+            fake_mp3 = os.path.join(tmpdir, "stem.mp3")
+            with open(fake_mp3, "wb") as f:
+                f.write(b"ID3\x03\x00\x00\x00dummy")
+            out_mp3_wav = os.path.join(tmpdir, "guitar_from_mp3.wav")
+            with patch("app.modules.audio_processor.processor.shutil.which", return_value=None):
+                with patch("app.modules.audio_processor.processor.librosa.load", return_value=(sig, sr)):
+                    self.processor.convert_to_wav(fake_mp3, out_mp3_wav)
+            with open(out_mp3_wav, "rb") as f:
+                mp3_wav_hdr = f.read(12)
+            self.assertTrue(mp3_wav_hdr.startswith(b"RIFF") and mp3_wav_hdr[8:12] == b"WAVE")
+
+            # Encoding failure in convert_to_ogg must raise RuntimeError and NOT copy broken file
+            bad_src = os.path.join(tmpdir, "corrupt.bin")
+            with open(bad_src, "wb") as f:
+                f.write(b"NOT_REAL_AUDIO_CONTENT")
+            failed_ogg = os.path.join(tmpdir, "failed.ogg")
+            with patch("app.modules.audio_processor.processor.shutil.which", return_value=None):
+                with self.assertRaises(RuntimeError):
+                    self.processor.convert_to_ogg(bad_src, failed_ogg)
+            self.assertFalse(os.path.exists(failed_ogg))
+
     def test_demucs_runner_soundfile_io_roundtrip(self) -> None:
         import torch
 

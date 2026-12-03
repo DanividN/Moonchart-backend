@@ -1131,46 +1131,82 @@ class AudioProcessor:
         return frontend_notes
 
     @staticmethod
-    def convert_to_ogg(source_path: str, dest_ogg_path: str) -> None:
-        """Converts audio to real OGG Vorbis via ffmpeg or soundfile/librosa fallback."""
+    def _load_audio_frames(source_path: str) -> tuple[np.ndarray, int]:
+        """Decodes an audio file to contiguous 2D float32 frames `(samples, channels)` and sample rate."""
         import soundfile as sf
+
+        if not source_path or not os.path.exists(source_path):
+            raise FileNotFoundError(f"Audio source file does not exist: {source_path}")
+
+        try:
+            data, sr = sf.read(source_path, dtype="float32", always_2d=True)
+            return data, int(sr)
+        except Exception:
+            y, sr = librosa.load(source_path, sr=None, mono=False)
+            arr = np.asarray(y, dtype=np.float32)
+            data = arr[:, None] if arr.ndim == 1 else arr.T
+            return data, int(sr)
+
+    @classmethod
+    def _transcode_audio(
+        cls,
+        source_path: str,
+        dest_path: str,
+        ffmpeg_args: list[str],
+        sf_format: str,
+        sf_subtype: str,
+    ) -> None:
+        """Transcodes audio cleanly via ffmpeg or chunked SoundFile without silent raw-copy fallbacks."""
+        import soundfile as sf
+
+        if not source_path or not os.path.exists(source_path):
+            raise FileNotFoundError(f"Source audio not found for conversion: {source_path}")
 
         ffmpeg_exe = shutil.which("ffmpeg")
         if ffmpeg_exe:
             try:
                 subprocess.run(
-                    [ffmpeg_exe, "-y", "-i", source_path, "-codec:a", "libvorbis", "-qscale:a", "5", dest_ogg_path],
+                    [ffmpeg_exe, "-y", "-i", source_path, *ffmpeg_args, dest_path],
                     check=True,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
                 return
             except Exception as ffmpeg_err:
-                logger.warn("ffmpeg conversion failed, trying soundfile Vorbis", error=str(ffmpeg_err))
+                logger.warn("ffmpeg conversion failed, trying soundfile", format=sf_format, error=str(ffmpeg_err))
 
         try:
-            try:
-                data, sr = sf.read(source_path, dtype="float32", always_2d=True)
-            except Exception:
-                y, sr = librosa.load(source_path, sr=None, mono=False)
-                arr = np.asarray(y, dtype=np.float32)
-                data = arr[:, None] if arr.ndim == 1 else arr.T
-
+            data, sr = cls._load_audio_frames(source_path)
             channels = data.shape[1] if data.ndim == 2 else 1
             chunk_frames = 65536
             with sf.SoundFile(
-                dest_ogg_path,
+                dest_path,
                 mode="w",
-                samplerate=int(sr),
+                samplerate=sr,
                 channels=channels,
-                format="OGG",
-                subtype="VORBIS",
-            ) as ogg_file:
+                format=sf_format,
+                subtype=sf_subtype,
+            ) as out_file:
                 for start in range(0, len(data), chunk_frames):
-                    ogg_file.write(np.ascontiguousarray(data[start : start + chunk_frames]))
-        except Exception as sf_err:
-            logger.warn("OGG Vorbis encoding failed, copying original audio", error=str(sf_err))
-            shutil.copy(source_path, dest_ogg_path)
+                    out_file.write(np.ascontiguousarray(data[start : start + chunk_frames]))
+        except Exception as err:
+            if os.path.exists(dest_path):
+                try:
+                    os.remove(dest_path)
+                except OSError:
+                    pass
+            logger.error("Audio encoding failed", format=sf_format, source=source_path, error=str(err))
+            raise RuntimeError(f"Failed to encode audio to {sf_format}: {err}") from err
+
+    @classmethod
+    def convert_to_wav(cls, source_path: str, dest_wav_path: str) -> None:
+        """Converts any supported audio input (MP3, FLAC, OGG, M4A, WAV) to genuine PCM_16 WAV."""
+        cls._transcode_audio(source_path, dest_wav_path, ["-codec:a", "pcm_s16le"], "WAV", "PCM_16")
+
+    @classmethod
+    def convert_to_ogg(cls, source_path: str, dest_ogg_path: str) -> None:
+        """Converts audio strictly to real OGG Vorbis, raising RuntimeError on encoding failure."""
+        cls._transcode_audio(source_path, dest_ogg_path, ["-codec:a", "libvorbis", "-qscale:a", "5"], "OGG", "VORBIS")
 
     @staticmethod
     def find_demucs_executable() -> str | None:

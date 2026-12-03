@@ -74,22 +74,12 @@ def process_audio_asset(
     asyncio.run(update_job_status(job_id, "processing"))
 
     try:
-        local_input_dir = os.path.join("storage", "input")
         local_output_dir = os.path.join("storage", "output", job_id)
-        os.makedirs(local_input_dir, exist_ok=True)
         os.makedirs(local_output_dir, exist_ok=True)
 
-        input_audio_path = options.get("master_path") or os.path.join(local_input_dir, "input.wav")
-        if not os.path.exists(input_audio_path):
-            import numpy as np
-            import soundfile as sf
-
-            sr = 44100
-            t = np.linspace(0, 5, sr * 5)
-            y = np.sin(2 * np.pi * 440 * t) * 0.5
-            input_audio_path = os.path.join(local_input_dir, "input.wav")
-            sf.write(input_audio_path, y, sr)
-            logger.info("Synthesized fallback test audio waveform for analysis")
+        input_audio_path = options.get("master_path")
+        if not input_audio_path or not os.path.exists(input_audio_path):
+            raise FileNotFoundError("El archivo de audio maestro solicitado ya no existe en disco.")
 
         target_instrument = "guitar"
         if ":" in job_type:
@@ -107,12 +97,12 @@ def process_audio_asset(
         warnings: list[dict] = []
 
         if is_isolated_stem and target_instrument != "vocals":
-            stem_audio_path = options.get("stem_path") or os.path.join(local_input_dir, "stem.wav")
-            if not os.path.exists(stem_audio_path):
+            stem_audio_path = options.get("stem_path")
+            if not stem_audio_path or not os.path.exists(stem_audio_path):
                 raise FileNotFoundError("No se encontró el stem aislado requerido (stem_path).")
 
             output_stem_path = os.path.join(local_output_dir, f"{target_instrument}.wav")
-            shutil.copy(stem_audio_path, output_stem_path)
+            processor.convert_to_wav(stem_audio_path, output_stem_path)
 
             song_ogg_path = os.path.join(local_output_dir, "song.ogg")
             processor.convert_to_ogg(input_audio_path, song_ogg_path)
@@ -270,5 +260,6 @@ def process_audio_asset(
     except Exception as e:
         logger.error("Audio processing task failed", job_id=job_id, error=str(e))
         asyncio.run(update_job_status(job_id, "failed", error_details=str(e)))
-        self.update_state(state="FAILURE", meta={"exc_type": type(e).__name__, "exc_message": str(e)})
+        if getattr(self.request, "id", None):
+            self.update_state(state="FAILURE", meta={"exc_type": type(e).__name__, "exc_message": str(e)})
         raise

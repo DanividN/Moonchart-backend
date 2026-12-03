@@ -138,13 +138,34 @@ async def _save_uploaded_audio(
     return db_asset
 
 
+def validate_storage_path(s3_key: str) -> str:
+    """Ensures a local storage key resolves strictly inside the server storage directory."""
+    if not s3_key or not isinstance(s3_key, str):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Ruta de archivo inválida.")
+
+    storage_root = os.path.realpath("storage")
+    resolved = os.path.realpath(s3_key)
+    try:
+        common = os.path.commonpath([storage_root, resolved])
+    except ValueError as err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Ruta de almacenamiento inválida.") from err
+
+    if common != storage_root or resolved == storage_root:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="La ruta del archivo está fuera del almacenamiento permitido.",
+        )
+    return resolved
+
+
 async def _resolve_asset_path(
     db: AsyncSession,
     current_user: User,
     asset_id: UUID | None,
     asset_type: str,
+    project_id: UUID | None = None,
 ) -> str | None:
-    """Resolve an audio file path strictly owned by current_user."""
+    """Resolve an audio file path strictly owned by current_user without cross-project fallback."""
     if asset_id is not None:
         asset = await db.get(AudioAsset, asset_id)
         if not asset:
@@ -154,18 +175,42 @@ async def _resolve_asset_path(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="No tienes permisos para usar este archivo de audio",
             )
-        if os.path.exists(asset.s3_key):
-            return asset.s3_key
+        if asset.asset_type != asset_type:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"El asset {asset_id} no corresponde al tipo requerido ({asset_type}).",
+            )
+        if project_id is not None and asset.project_id is not None and asset.project_id != project_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="El asset solicitado pertenece a otro proyecto.",
+            )
+        safe_path = validate_storage_path(asset.s3_key)
+        if not os.path.exists(safe_path):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"El archivo físico para el asset {asset_id} no existe en el servidor; súbelo nuevamente.",
+            )
+        return safe_path
+
+    if project_id is None:
+        return None
 
     stmt = (
         select(AudioAsset)
-        .where(AudioAsset.asset_type == asset_type, AudioAsset.owner_id == current_user.id)
+        .where(
+            AudioAsset.asset_type == asset_type,
+            AudioAsset.owner_id == current_user.id,
+            AudioAsset.project_id == project_id,
+        )
         .order_by(desc(AudioAsset.created_at))
         .limit(1)
     )
     latest = (await db.execute(stmt)).scalar_one_or_none()
-    if latest and os.path.exists(latest.s3_key):
-        return latest.s3_key
+    if latest:
+        safe_path = validate_storage_path(latest.s3_key)
+        if os.path.exists(safe_path):
+            return safe_path
 
     return None
 
@@ -177,10 +222,16 @@ async def create_audio_asset(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     await _verify_project_ownership(db, asset_in.project_id, current_user)
+    safe_key = validate_storage_path(asset_in.s3_key)
+    if not os.path.exists(safe_key):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="La ruta de almacenamiento indicada no corresponde a un archivo existente en storage.",
+        )
     db_asset = AudioAsset(
         owner_id=current_user.id,
         project_id=asset_in.project_id,
-        s3_key=asset_in.s3_key,
+        s3_key=safe_key,
         asset_type=asset_in.asset_type,
         status="pending",
     )
@@ -197,13 +248,24 @@ async def trigger_processing(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     await _verify_project_ownership(db, job_in.project_id, current_user)
-    master_path = await _resolve_asset_path(db, current_user, job_in.master_asset_id, "master_track")
-    stem_path = await _resolve_asset_path(db, current_user, job_in.stem_asset_id, "stem_track")
+    master_path = await _resolve_asset_path(
+        db, current_user, job_in.master_asset_id, "master_track", project_id=job_in.project_id
+    )
+    stem_path = await _resolve_asset_path(
+        db, current_user, job_in.stem_asset_id, "stem_track", project_id=job_in.project_id
+    )
 
     if not master_path:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Debes subir primero el archivo de audio maestro.",
+        )
+
+    opts = job_in.options or {}
+    if opts.get("is_isolated_stem") and job_in.job_type != "midi_generation:vocals" and not stem_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Debes seleccionar o subir el archivo stem aislado para este proyecto.",
         )
 
     db_job = ProcessingJob(
