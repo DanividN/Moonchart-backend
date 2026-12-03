@@ -536,6 +536,9 @@ class AudioProcessor:
                         colors = list(mappings.values())
                         pitch = colors[int(t_start * 10) % len(colors)]
                     instrument.notes.append(pretty_midi.Note(velocity=100, pitch=pitch, start=t_start, end=t_end))
+                    if track_name == "PART DRUMS" and cat == "tom":
+                        # Pro Drums Rock Band MIDI marker 111 marks Blue pad (99) as a Tom instead of Cymbal
+                        instrument.notes.append(pretty_midi.Note(velocity=100, pitch=111, start=t_start, end=t_end))
 
             pm.instruments.append(instrument)
 
@@ -973,10 +976,11 @@ class AudioProcessor:
                 elif cat == "tom" and max_lane >= 3:
                     notes_to_add.append((3, "strum", "Tom (DSP Media-Alta)", 0))
                 elif cat == "crash" and max_lane >= 4:
-                    notes_to_add.append((4, "strum", "Crash Cymbal (Acento Alta Frecuencia)", 0))
+                    notes_to_add.append((4, "cymbal", "Crash Cymbal (Platillo Pro Drums)", 0))
                 else:
                     drum_lane = min(max_lane, 2)
-                    notes_to_add.append((drum_lane, "strum", "Hi-Hat/Platillo (DSP Alta Frecuencia)", 0))
+                    drum_type = "cymbal" if drum_lane >= 2 else "strum"
+                    notes_to_add.append((drum_lane, drum_type, "Hi-Hat / Platillo (Pro Drums)", 0))
             else:
                 if delta_ticks_prev == 0:
                     continue

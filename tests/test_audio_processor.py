@@ -54,6 +54,8 @@ class AudioProcessorTests(unittest.TestCase):
         self.assertIn(3, lanes_present)
         kick_notes = [n for n in notes if n["lane"] == 0 and n["type"] == "kick_pedal"]
         self.assertGreater(len(kick_notes), 0)
+        cymbal_notes = [n for n in notes if n["type"] == "cymbal" and n["lane"] in (2, 4)]
+        self.assertGreater(len(cymbal_notes), 0)
 
     def test_difficulty_scaling_and_tap_generation(self) -> None:
         # Build dense 16th-note bursts (0.125s apart at 120 BPM = 48 ticks)
