@@ -23,6 +23,14 @@ class Settings(BaseSettings):
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ]
+    PUBLIC_APP_URL: str = "http://localhost:3300"
+    SESSION_DAYS: int = 30
+    SMTP_HOST: str = "localhost"
+    SMTP_PORT: int = 1025
+    SMTP_STARTTLS: bool = False
+    SMTP_USERNAME: str | None = None
+    SMTP_PASSWORD: str | None = None
+    MAIL_FROM: str = "Mooncharts <cuentas@mooncharts.local>"
     MAX_AUDIO_UPLOAD_MB: int = 100
     
     # AWS S3

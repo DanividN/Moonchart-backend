@@ -57,8 +57,14 @@ async def request_context_middleware(request: Request, call_next):
     start = time.perf_counter()
     status_code = 500
     try:
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            # Return the error through CORSMiddleware so the editor can read the response.
+            response = await global_exception_handler(request, exc)
         status_code = response.status_code
+        if request.url.path.startswith(settings.API_V1_STR):
+            response.headers["Cache-Control"] = "no-store"
         response.headers["X-Request-ID"] = request_id
         return response
     finally:
@@ -79,7 +85,7 @@ app.add_middleware(
     allow_origins=settings.ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "X-Mooncharts-Client", "X-Mooncharts-Account"],
     expose_headers=["X-Request-ID"],
 )
 

@@ -1,4 +1,7 @@
+import asyncio
+import base64
 import os
+import shutil
 import uuid
 from typing import Annotated
 from uuid import UUID
@@ -8,10 +11,15 @@ from fastapi.responses import FileResponse
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import get_current_user
+from app.api.dependencies import get_current_user, get_verified_user
 from app.core.config import settings
 from app.core.database import get_db
 from app.modules.audio_processor import schemas
+from app.modules.audio_processor.con_importer import (
+    STFS_MAGICS,
+    extract_con_song_package,
+    materialize_con_audio_stems,
+)
 from app.modules.audio_processor.models import AudioAsset, ProcessingJob
 from app.modules.audio_processor.tasks import process_audio_asset
 from app.modules.projects.models import Project
@@ -215,36 +223,10 @@ async def _resolve_asset_path(
     return None
 
 
-@router.post("/assets", response_model=schemas.AudioAssetResponse)
-async def create_audio_asset(
-    asset_in: schemas.AudioAssetCreate,
-    current_user: Annotated[User, Depends(get_current_user)],
-    db: Annotated[AsyncSession, Depends(get_db)],
-):
-    await _verify_project_ownership(db, asset_in.project_id, current_user)
-    safe_key = validate_storage_path(asset_in.s3_key)
-    if not os.path.exists(safe_key):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="La ruta de almacenamiento indicada no corresponde a un archivo existente en storage.",
-        )
-    db_asset = AudioAsset(
-        owner_id=current_user.id,
-        project_id=asset_in.project_id,
-        s3_key=safe_key,
-        asset_type=asset_in.asset_type,
-        status="pending",
-    )
-    db.add(db_asset)
-    await db.commit()
-    await db.refresh(db_asset)
-    return db_asset
-
-
 @router.post("/process", response_model=schemas.ProcessingJobResponse)
 async def trigger_processing(
     job_in: schemas.ProcessingJobCreate,
-    current_user: Annotated[User, Depends(get_current_user)],
+    current_user: Annotated[User, Depends(get_verified_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     await _verify_project_ownership(db, job_in.project_id, current_user)
@@ -375,3 +357,111 @@ async def get_job_status(
     if job.project_id:
         await _verify_project_ownership(db, job.project_id, current_user)
     return job
+
+
+@router.post("/import-con")
+async def import_con_package(
+    current_user: Annotated[User, Depends(get_verified_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    project_id: UUID | None = None,
+    file: UploadFile = File(...),
+):
+    """
+    Desempaqueta un archivo Xbox 360 CON/STFS (Rock Band 3 / C3), extrae `songs.dta`,
+    el `.mid` y los canales `.mogg` a `song.ogg` + stems `.wav`.
+    """
+    await _verify_project_ownership(db, project_id, current_user)
+
+    max_con_mb = max(settings.MAX_AUDIO_UPLOAD_MB, 150)
+    max_con_bytes = max_con_mb * 1024 * 1024
+    chunks: list[bytes] = []
+    total_size = 0
+    while True:
+        chunk = await file.read(CHUNK_SIZE)
+        if not chunk:
+            break
+        total_size += len(chunk)
+        if total_size > max_con_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"El paquete CON supera el límite máximo permitido ({max_con_mb} MB).",
+            )
+        chunks.append(chunk)
+
+    raw_bytes = b"".join(chunks)
+    if len(raw_bytes) < 0xB000 or raw_bytes[:4] not in STFS_MAGICS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El archivo no tiene una cabecera válida de paquete Xbox 360 CON/LIVE/PIRS.",
+        )
+
+    try:
+        extracted = await asyncio.to_thread(extract_con_song_package, raw_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    job_uuid = uuid.uuid4()
+    asset_uuid = uuid.uuid4()
+    output_dir = os.path.join("storage", "output", str(job_uuid))
+    master_path = os.path.join("storage", "input", f"{asset_uuid}.ogg")
+    meta = extracted["metadata"] or {}
+
+    try:
+        written_stems = await asyncio.to_thread(
+            materialize_con_audio_stems,
+            extracted["audio_bytes"],
+            meta.get("tracks") or {},
+            meta.get("pans"),
+            output_dir,
+            master_path,
+        )
+
+        db_asset = AudioAsset(
+            id=asset_uuid,
+            owner_id=current_user.id,
+            project_id=project_id,
+            s3_key=master_path,
+            asset_type="master_track",
+            status="ready",
+        )
+        db.add(db_asset)
+
+        db_job = ProcessingJob(
+            id=job_uuid,
+            owner_id=current_user.id,
+            project_id=project_id,
+            job_type="con_import",
+            status="completed",
+            result_data={
+                "source": "xbox360_con",
+                "stems": written_stems,
+                "metadata": meta,
+            },
+        )
+        db.add(db_job)
+        await db.commit()
+    except Exception as exc:
+        shutil.rmtree(output_dir, ignore_errors=True)
+        if os.path.exists(master_path):
+            try:
+                os.remove(master_path)
+            except OSError:
+                pass
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"No se pudo decodificar el audio del paquete CON: {exc}",
+        ) from exc
+
+    midi_bytes = extracted.get("midi_bytes")
+    chart_bytes = extracted.get("chart_bytes")
+    return {
+        "job_id": str(job_uuid),
+        "master_asset_id": str(asset_uuid),
+        "filename": extracted.get("midi_filename") or "notes.mid",
+        "midi_base64": base64.b64encode(midi_bytes).decode("ascii") if midi_bytes else None,
+        "chart_text": chart_bytes.decode("utf-8", errors="replace") if chart_bytes else None,
+        "metadata": meta,
+        "stems": written_stems,
+    }

@@ -6,9 +6,12 @@ gracefully to None so the multi-band DSP pipeline always guarantees output.
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import os
 from pathlib import Path
+import re
 from typing import Any
+import unicodedata
 
 import numpy as np
 import structlog
@@ -179,22 +182,446 @@ def _get_whisper_model():
     return _WHISPER_MODEL
 
 
-def transcribe_vocals_with_whisper(audio_path: str) -> list[dict[str, Any]] | None:
+_LRC_TAG_GLOBAL_RE = re.compile(r"\[(\d{1,2}:)?(\d{1,2}):(\d{1,2})([.,]\d+)?\]|\[(\d+(?:\.\d+)?)\]")
+_ANGLE_WORD_TAG_RE = re.compile(r"<(\d{1,2}:)?(\d{1,2}):(\d{1,2})([.,]\d+)?>")
+_LRC_OFFSET_RE = re.compile(r"^\[offset:\s*([+-]?\d+)\s*\]$", re.IGNORECASE)
+_LRC_META_RE = re.compile(r"^\[[a-z]{1,12}:.*\]$", re.IGNORECASE)
+_SUBTITLE_CUE_RE = re.compile(
+    r"^((?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)\s*-->\s*((?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)"
+)
+
+
+def _normalize_word_token(word: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", word.lower())
+    ascii_only = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", "", ascii_only)
+
+
+def _parse_clock_seconds(clock: str) -> float | None:
+    normalized = clock.strip().replace(",", ".")
+    parts = normalized.split(":")
+    try:
+        if len(parts) == 2:
+            return float(parts[0]) * 60.0 + float(parts[1])
+        if len(parts) == 3:
+            return float(parts[0]) * 3600.0 + float(parts[1]) * 60.0 + float(parts[2])
+        return float(normalized)
+    except ValueError:
+        return None
+
+
+def parse_guide_lyrics(raw_text: str | None) -> tuple[str, list[dict[str, Any]]]:
+    """Extracts clean prompt text and stanzas from plain text, `.lrc`, `.srt`, or `.vtt`."""
+    if not raw_text or not raw_text.strip():
+        return "", []
+
+    normalized = raw_text.replace("\ufeff", "").replace("\r\n", "\n").replace("\r", "\n")
+    stanzas: list[dict[str, Any]] = []
+
+    if re.search(r"^\s*WEBVTT\b|-->", normalized, re.MULTILINE):
+        for block in re.split(r"\n{2,}", normalized):
+            lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
+            if not lines or lines[0].startswith(("WEBVTT", "NOTE", "STYLE", "REGION")):
+                continue
+            cue_idx = next((idx for idx, ln in enumerate(lines) if _SUBTITLE_CUE_RE.match(ln)), -1)
+            if cue_idx == -1:
+                continue
+            m = _SUBTITLE_CUE_RE.match(lines[cue_idx])
+            if not m:
+                continue
+            start_s = _parse_clock_seconds(m.group(1))
+            end_s = _parse_clock_seconds(m.group(2))
+            if start_s is None:
+                continue
+            body = re.sub(r"<[^>]+>", " ", " ".join(lines[cue_idx + 1 :]))
+            body = re.sub(r"\s+", " ", body).strip()
+            words = [w for w in body.split() if w]
+            if words:
+                stanzas.append(
+                    {
+                        "seconds": max(0.0, start_s),
+                        "end_seconds": end_s if end_s is not None and end_s > start_s else None,
+                        "text": " ".join(words),
+                        "words": words,
+                    }
+                )
+        if stanzas:
+            stanzas.sort(key=lambda s: float(s["seconds"]))
+            prompt = " / ".join(s["text"] for s in stanzas)[:600]
+            return prompt, stanzas
+
+    offset_sec = 0.0
+    for line in normalized.split("\n"):
+        off_match = _LRC_OFFSET_RE.match(line.strip())
+        if off_match:
+            offset_sec = int(off_match.group(1)) / 1000.0
+            break
+
+    has_any_timestamp = bool(_LRC_TAG_GLOBAL_RE.search(normalized))
+    for line in normalized.split("\n"):
+        trimmed = line.strip()
+        if not trimmed:
+            continue
+        tags = list(_LRC_TAG_GLOBAL_RE.finditer(trimmed))
+        if has_any_timestamp and not tags:
+            # Skip non-timestamped LRC metadata or comments when timestamped lines exist
+            continue
+        if _LRC_META_RE.match(trimmed) and not tags:
+            continue
+
+        clean_body = _LRC_TAG_GLOBAL_RE.sub("", trimmed)
+        clean_body = _ANGLE_WORD_TAG_RE.sub(" ", clean_body)
+        clean_body = re.sub(r"\s+", " ", clean_body).strip()
+        words = [w for w in clean_body.split() if w]
+        if not words:
+            continue
+
+        if tags:
+            for tag in tags:
+                sec = _parse_clock_seconds(tag.group(0)[1:-1])
+                if sec is not None:
+                    stanzas.append(
+                        {
+                            "seconds": max(0.0, sec - offset_sec),
+                            "end_seconds": None,
+                            "text": " ".join(words),
+                            "words": words,
+                        }
+                    )
+        else:
+            stanzas.append(
+                {
+                    "seconds": None,
+                    "end_seconds": None,
+                    "text": " ".join(words),
+                    "words": words,
+                }
+            )
+
+    if has_any_timestamp:
+        stanzas.sort(key=lambda s: float(s["seconds"] or 0.0))
+
+    prompt = " / ".join(s["text"] for s in stanzas)[:600]
+    return prompt, stanzas
+
+
+def extend_sustained_vocal_durations(
+    words_out: list[dict[str, Any]],
+    y_stem: np.ndarray | None,
+    sr: int = 44100,
+    max_sustain_sec: float = 4.5,
+) -> list[dict[str, Any]]:
+    """
+    Measures real RMS decay on the isolated vocal stem so held karaoke vowels
+    preserve their full sustain length instead of truncating at Whisper's short word box.
+    """
+    if not words_out or y_stem is None or len(y_stem) < max(512, sr // 10):
+        return words_out
+
+    hop_length = 512
+    frame_length = 2048
+    import librosa
+
+    rms = librosa.feature.rms(y=y_stem, frame_length=frame_length, hop_length=hop_length)[0]
+    if len(rms) == 0:
+        return words_out
+
+    global_peak = float(np.percentile(rms, 98))
+    if global_peak <= 1e-4:
+        return words_out
+
+    frame_sec = hop_length / float(sr)
+    ordered = sorted(words_out, key=lambda item: float(item.get("time", 0.0)))
+
+    for idx, item in enumerate(ordered):
+        start_t = max(0.0, float(item.get("time", 0.0)))
+        orig_dur = max(0.08, float(item.get("duration_sec", 0.18)))
+        end_t = start_t + orig_dur
+
+        next_start = float(ordered[idx + 1].get("time", end_t + max_sustain_sec)) if idx + 1 < len(ordered) else start_t + max_sustain_sec
+        upper_t = min(start_t + max_sustain_sec, max(end_t, next_start - 0.04))
+        if upper_t <= end_t + 0.03:
+            continue
+
+        start_f = max(0, min(len(rms) - 1, int(start_t / frame_sec)))
+        end_f = max(start_f + 1, min(len(rms), int(np.ceil(end_t / frame_sec))))
+        upper_f = max(end_f, min(len(rms), int(np.floor(upper_t / frame_sec))))
+
+        word_slice = rms[start_f:end_f]
+        word_peak = float(np.percentile(word_slice, 80)) if len(word_slice) > 0 else global_peak * 0.35
+        hold_threshold = max(global_peak * 0.06, word_peak * 0.24)
+
+        last_active_f = end_f - 1
+        dip_frames = 0
+        for f_idx in range(end_f, upper_f):
+            if rms[f_idx] >= hold_threshold:
+                last_active_f = f_idx
+                dip_frames = 0
+            else:
+                dip_frames += 1
+                if dip_frames > 2:
+                    break
+
+        extended_end = max(end_t, min(upper_t, (last_active_f + 1) * frame_sec))
+        item["duration_sec"] = round(max(orig_dur, extended_end - start_t), 3)
+
+    return ordered
+
+
+def _interpolate_missing_words(
+    tokens: list[str],
+    window_start: float,
+    window_end: float,
+    phrase_start_first: bool,
+    phrase_end_last: bool,
+    confidence: float = 0.72,
+) -> list[dict[str, Any]]:
+    if not tokens:
+        return []
+    span = max(0.24 * len(tokens), window_end - window_start)
+    step = min(0.55, span / len(tokens))
+    dur = max(0.10, min(0.45, step * 0.78))
+    out: list[dict[str, Any]] = []
+    for idx, tok in enumerate(tokens):
+        out.append(
+            {
+                "time": round(window_start + idx * step, 3),
+                "duration_sec": round(dur, 3),
+                "lyric": tok,
+                "confidence": confidence,
+                "phrase_start": phrase_start_first and idx == 0,
+                "phrase_end": phrase_end_last and idx == len(tokens) - 1,
+            }
+        )
+    return out
+
+
+def _align_token_sequence(
+    guide_tokens: list[tuple[str, bool, bool]],
+    whisper_slice: list[dict[str, Any]],
+    fallback_start: float,
+    fallback_end: float,
+) -> list[dict[str, Any]]:
+    """Aligns exact guide words `(word, phrase_start, phrase_end)` onto Whisper word timings."""
+    if not guide_tokens:
+        return []
+    if not whisper_slice:
+        return _interpolate_missing_words(
+            [g[0] for g in guide_tokens],
+            fallback_start,
+            fallback_end,
+            phrase_start_first=guide_tokens[0][1],
+            phrase_end_last=guide_tokens[-1][2],
+        )
+
+    g_norm = [_normalize_word_token(g[0]) for g in guide_tokens]
+    w_norm = [_normalize_word_token(str(w.get("lyric", ""))) for w in whisper_slice]
+
+    # When lengths match within a tight stanza, preserve natural 1:1 rhythm alignment
+    if len(guide_tokens) == len(whisper_slice):
+        aligned: list[dict[str, Any]] = []
+        for idx, ((word_txt, is_start, is_end), w_item) in enumerate(zip(guide_tokens, whisper_slice)):
+            aligned.append(
+                {
+                    **w_item,
+                    "lyric": word_txt,
+                    "phrase_start": is_start,
+                    "phrase_end": is_end,
+                }
+            )
+        return aligned
+
+    matcher = SequenceMatcher(None, g_norm, w_norm, autojunk=False)
+    anchors: dict[int, dict[str, Any]] = {}
+    for block in matcher.get_matching_blocks():
+        for offset in range(block.size):
+            g_idx = block.a + offset
+            w_idx = block.b + offset
+            if g_idx < len(guide_tokens) and w_idx < len(whisper_slice):
+                anchors[g_idx] = whisper_slice[w_idx]
+
+    if not anchors:
+        return _interpolate_missing_words(
+            [g[0] for g in guide_tokens],
+            float(whisper_slice[0].get("time", fallback_start)),
+            max(
+                fallback_end,
+                float(whisper_slice[-1].get("time", fallback_start)) + float(whisper_slice[-1].get("duration_sec", 0.3)),
+            ),
+            phrase_start_first=guide_tokens[0][1],
+            phrase_end_last=guide_tokens[-1][2],
+        )
+
+    # Walk guide tokens and fill unmatched runs cleanly between adjacent Whisper anchors
+    result: list[dict[str, Any]] = []
+    idx = 0
+    while idx < len(guide_tokens):
+        if idx in anchors:
+            word_txt, is_start, is_end = guide_tokens[idx]
+            w_item = anchors[idx]
+            result.append(
+                {
+                    **w_item,
+                    "lyric": word_txt,
+                    "phrase_start": is_start,
+                    "phrase_end": is_end,
+                }
+            )
+            idx += 1
+            continue
+
+        run_end = idx
+        while run_end < len(guide_tokens) and run_end not in anchors:
+            run_end += 1
+
+        prev_anchor = anchors.get(idx - 1)
+        next_anchor = anchors.get(run_end)
+        seg_start = (
+            float(prev_anchor["time"]) + max(0.08, float(prev_anchor.get("duration_sec", 0.2))) + 0.02
+            if prev_anchor
+            else max(fallback_start, float(whisper_slice[0].get("time", fallback_start)))
+        )
+        if next_anchor:
+            seg_end = max(seg_start + 0.14 * (run_end - idx), float(next_anchor["time"]) - 0.03)
+        else:
+            last_w_end = float(whisper_slice[-1].get("time", seg_start)) + float(whisper_slice[-1].get("duration_sec", 0.35))
+            seg_end = max(seg_start + 0.25 * (run_end - idx), fallback_end, last_w_end)
+
+        run_len = run_end - idx
+        step = max(0.10, (seg_end - seg_start) / run_len)
+        dur = max(0.08, min(0.65, step * 0.80))
+        for offset in range(run_len):
+            word_txt, is_start, is_end = guide_tokens[idx + offset]
+            w_start = seg_start + offset * step
+            w_dur = (seg_end - w_start) if (offset == run_len - 1 and not next_anchor and seg_end > w_start) else dur
+            result.append(
+                {
+                    "time": round(w_start, 3),
+                    "duration_sec": round(max(0.08, w_dur), 3),
+                    "lyric": word_txt,
+                    "confidence": 0.82,
+                    "phrase_start": is_start,
+                    "phrase_end": is_end,
+                }
+            )
+        idx = run_end
+
+    return result
+
+
+def align_whisper_with_guide_lyrics(
+    whisper_words: list[dict[str, Any]],
+    guide_lyrics: str | None,
+) -> list[dict[str, Any]]:
+    """
+    Combines Whisper word timestamps & durations with exact user-provided guide lyrics
+    (plain `.txt` or `.lrc` / `.srt` / `.vtt`), fixing spelling while keeping karaoke timings.
+    """
+    _, stanzas = parse_guide_lyrics(guide_lyrics)
+    if not stanzas:
+        return whisper_words
+
+    ordered_whisper = sorted(whisper_words or [], key=lambda item: float(item.get("time", 0.0)))
+    has_timestamps = any(s.get("seconds") is not None for s in stanzas)
+
+    if has_timestamps:
+        aligned_all: list[dict[str, Any]] = []
+        w_cursor = 0
+        for s_idx, stanza in enumerate(stanzas):
+            s_start = float(stanza["seconds"] or 0.0)
+            next_start = (
+                float(stanzas[s_idx + 1]["seconds"])
+                if s_idx + 1 < len(stanzas) and stanzas[s_idx + 1].get("seconds") is not None
+                else (float(stanza["end_seconds"]) if stanza.get("end_seconds") else s_start + max(1.5, len(stanza["words"]) * 0.45))
+            )
+            win_lo = s_start - 0.65
+            win_hi = max(s_start + 0.35, next_start - 0.15)
+
+            while w_cursor < len(ordered_whisper) and float(ordered_whisper[w_cursor].get("time", 0.0)) < win_lo:
+                w_cursor += 1
+            win_end_idx = w_cursor
+            while win_end_idx < len(ordered_whisper) and float(ordered_whisper[win_end_idx].get("time", 0.0)) <= win_hi:
+                win_end_idx += 1
+
+            win_whisper = ordered_whisper[w_cursor:win_end_idx]
+            w_cursor = win_end_idx
+
+            g_words = stanza["words"]
+            guide_tokens = [(w, i == 0, i == len(g_words) - 1) for i, w in enumerate(g_words)]
+            aligned_all.extend(_align_token_sequence(guide_tokens, win_whisper, s_start, next_start - 0.05))
+        return aligned_all
+
+    if not ordered_whisper:
+        return whisper_words
+
+    flat_guide: list[tuple[str, bool, bool]] = []
+    for stanza in stanzas:
+        words = stanza["words"]
+        for i, w in enumerate(words):
+            flat_guide.append((w, i == 0, i == len(words) - 1))
+
+    g_norm = [_normalize_word_token(g[0]) for g in flat_guide]
+    w_norm = [_normalize_word_token(str(w.get("lyric", ""))) for w in ordered_whisper]
+    matcher = SequenceMatcher(None, g_norm, w_norm, autojunk=False)
+    matched_count = sum(b.size for b in matcher.get_matching_blocks())
+    overlap_ratio = matched_count / float(max(1, min(len(g_norm), len(w_norm))))
+    if overlap_ratio < 0.22:
+        return whisper_words
+
+    first_t = float(ordered_whisper[0].get("time", 0.0))
+    last_t = float(ordered_whisper[-1].get("time", first_t)) + float(ordered_whisper[-1].get("duration_sec", 0.35))
+    return _align_token_sequence(flat_guide, ordered_whisper, first_t, last_t)
+
+
+def _prepare_whisper_audio_16k(
+    audio_path: str,
+    y_stem: np.ndarray | None = None,
+    sr: int = 44100,
+) -> np.ndarray:
+    """
+    Loads or resamples vocal audio to 16 kHz mono float32 ndarray so Faster-Whisper
+    never invokes PyAV `av.open(..., metadata_errors=...)` (incompatible with PyAV 19+).
+    """
+    import librosa
+
+    if y_stem is not None and len(y_stem) > 0:
+        mono = np.asarray(y_stem, dtype=np.float32)
+        if mono.ndim > 1:
+            mono = np.mean(mono, axis=0, dtype=np.float32)
+        if sr != 16000:
+            mono = librosa.resample(mono, orig_sr=int(sr), target_sr=16000)
+        return np.ascontiguousarray(mono, dtype=np.float32)
+
+    audio_16k, _ = librosa.load(audio_path, sr=16000, mono=True)
+    return np.ascontiguousarray(audio_16k, dtype=np.float32)
+
+
+def transcribe_vocals_with_whisper(
+    audio_path: str,
+    y_stem: np.ndarray | None = None,
+    sr: int = 44100,
+    guide_lyrics: str | None = None,
+) -> list[dict[str, Any]] | None:
     """
     Runs Faster-Whisper word-level timestamp alignment on an isolated vocal stem,
-    producing lyric tokens with start/end times and phrase boundaries.
+    optionally guided by reference `.lrc`/`.txt` lyrics, and extends sustained vowel durations.
     """
-    if not audio_path or not os.path.exists(audio_path):
+    if (y_stem is None or len(y_stem) == 0) and (not audio_path or not os.path.exists(audio_path)):
         return None
 
     try:
         model = _get_whisper_model()
-        segments, info = model.transcribe(
-            audio_path,
-            word_timestamps=True,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 300},
-        )
+        audio_16k = _prepare_whisper_audio_16k(audio_path, y_stem=y_stem, sr=sr)
+        prompt_text, _ = parse_guide_lyrics(guide_lyrics)
+        transcribe_kwargs: dict[str, Any] = {
+            "word_timestamps": True,
+            "vad_filter": True,
+            "vad_parameters": {"min_silence_duration_ms": 300},
+        }
+        if prompt_text:
+            transcribe_kwargs["initial_prompt"] = prompt_text
+
+        segments, info = model.transcribe(audio_16k, **transcribe_kwargs)
 
         words_out: list[dict[str, Any]] = []
         for segment in segments:
@@ -219,7 +646,12 @@ def transcribe_vocals_with_whisper(audio_path: str) -> list[dict[str, Any]] | No
                     }
                 )
 
-        logger.info("Whisper vocal word alignment finished", word_count=len(words_out))
+        if guide_lyrics and guide_lyrics.strip():
+            words_out = align_whisper_with_guide_lyrics(words_out, guide_lyrics)
+        if y_stem is not None:
+            words_out = extend_sustained_vocal_durations(words_out, y_stem, sr=sr)
+
+        logger.info("Whisper vocal word alignment finished", word_count=len(words_out), guided=bool(prompt_text))
         return words_out
     except Exception as exc:
         logger.warn("Whisper vocal transcription failed, using DSP fallback", error=str(exc))

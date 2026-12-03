@@ -174,13 +174,125 @@ GENRE_PROFILES: Dict[str, Dict[str, Any]] = {
         "allow_dense_chords": False,
         "allow_tap": True,
     },
+    "duranguense": {
+        "key": "duranguense",
+        "label": "Duranguense / Regional / Banda",
+        "bp_onset_bias": 0.04,
+        "bp_frame_bias": 0.03,
+        "bp_min_note_ms": 65.0,
+        "chord_cluster_sec": 0.040,
+        "min_gap_mult_scale": 1.2,
+        "burst_strength_floor": 0.58,
+        "rms_rel_gate": 0.38,
+        "strength_floor_bias": 0.08,
+        "max_chord_cap": 2,
+        "allow_dense_chords": False,
+        "allow_tap": True,
+    },
+    "merengue": {
+        "key": "merengue",
+        "label": "Merengue / Mambo",
+        "bp_onset_bias": 0.06,
+        "bp_frame_bias": 0.05,
+        "bp_min_note_ms": 65.0,
+        "chord_cluster_sec": 0.045,
+        "min_gap_mult_scale": 1.25,
+        "burst_strength_floor": 0.62,
+        "rms_rel_gate": 0.45,
+        "strength_floor_bias": 0.13,
+        "max_chord_cap": 2,
+        "allow_dense_chords": False,
+        "allow_tap": True,
+    },
+    "bachata": {
+        "key": "bachata",
+        "label": "Bachata / Bolero",
+        "bp_onset_bias": 0.05,
+        "bp_frame_bias": 0.04,
+        "bp_min_note_ms": 80.0,
+        "chord_cluster_sec": 0.055,
+        "min_gap_mult_scale": 1.65,
+        "burst_strength_floor": 0.70,
+        "rms_rel_gate": 0.42,
+        "strength_floor_bias": 0.12,
+        "max_chord_cap": 2,
+        "allow_dense_chords": False,
+        "allow_tap": True,
+    },
+    "cumbia": {
+        "key": "cumbia",
+        "label": "Cumbia / Tropical / Vallenato",
+        "bp_onset_bias": 0.07,
+        "bp_frame_bias": 0.05,
+        "bp_min_note_ms": 80.0,
+        "chord_cluster_sec": 0.060,
+        "min_gap_mult_scale": 1.5,
+        "burst_strength_floor": 0.66,
+        "rms_rel_gate": 0.44,
+        "strength_floor_bias": 0.14,
+        "max_chord_cap": 2,
+        "allow_dense_chords": False,
+        "allow_tap": True,
+    },
+    "salsa": {
+        "key": "salsa",
+        "label": "Salsa / Timba / Son",
+        "bp_onset_bias": 0.04,
+        "bp_frame_bias": 0.03,
+        "bp_min_note_ms": 70.0,
+        "chord_cluster_sec": 0.050,
+        "min_gap_mult_scale": 1.35,
+        "burst_strength_floor": 0.60,
+        "rms_rel_gate": 0.40,
+        "strength_floor_bias": 0.10,
+        "max_chord_cap": 3,
+        "allow_dense_chords": False,
+        "allow_tap": True,
+    },
+    "jazz": {
+        "key": "jazz",
+        "label": "Jazz / Blues / Fusión",
+        "bp_onset_bias": 0.02,
+        "bp_frame_bias": 0.01,
+        "bp_min_note_ms": 65.0,
+        "chord_cluster_sec": 0.050,
+        "min_gap_mult_scale": 1.3,
+        "burst_strength_floor": 0.56,
+        "rms_rel_gate": 0.32,
+        "strength_floor_bias": 0.06,
+        "max_chord_cap": 3,
+        "allow_dense_chords": True,
+        "allow_tap": True,
+    },
+    "orchestral": {
+        "key": "orchestral",
+        "label": "Clásica / Soundtrack / Orquestal",
+        "bp_onset_bias": 0.09,
+        "bp_frame_bias": 0.07,
+        "bp_min_note_ms": 105.0,
+        "chord_cluster_sec": 0.085,
+        "min_gap_mult_scale": 1.9,
+        "burst_strength_floor": 0.74,
+        "rms_rel_gate": 0.44,
+        "strength_floor_bias": 0.16,
+        "max_chord_cap": 3,
+        "allow_dense_chords": False,
+        "allow_tap": False,
+    },
 }
 
 _GENRE_ALIASES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
     (("metal", "shred", "prog", "thrash", "djent", "hardcore", "heavy"), "metal"),
-    (("ballad", "balada", "acoustic", "acustica", "acústica", "r&b", "rnb", "soul", "folk", "jazz", "lofi"), "ballad"),
+    (("duranguense", "pasito", "regional", "banda", "norteno", "norteño", "sierreno", "sierreño", "corrido", "mariachi", "ranchera", "grupero", "tejano", "quebradita"), "duranguense"),
+    (("merengue", "mambo", "pambiche"), "merengue"),
+    (("bachata", "bolero", "trova", "requinto"), "bachata"),
+    (("cumbia", "tropical", "vallenato", "chicha", "sonidero", "tex-mex"), "cumbia"),
+    (("salsa", "timba", "son cubano", "montuno", "guaguanco", "guaguancó", "boogaloo", "latin jazz"), "salsa"),
+    (("jazz", "blues", "fusion", "fusión", "swing", "bossa", "bebop"), "jazz"),
+    (("orchestral", "orquestal", "classical", "clasica", "clásica", "soundtrack", "cinematic", "symphonic", "sinfonica", "sinfónica", "bso"), "orchestral"),
+    (("ballad", "balada", "acoustic", "acustica", "acústica", "r&b", "rnb", "soul", "folk", "lofi"), "ballad"),
     (("pop", "synth", "electronic", "electrónica", "electronica", "edm", "dance", "disco", "electro"), "pop"),
-    (("funk", "hiphop", "hip-hop", "hip hop", "rap", "urbano", "latin", "latino", "reggaeton", "groove"), "funk"),
+    (("funk", "hiphop", "hip-hop", "hip hop", "rap", "urbano", "reggaeton", "reggaetón", "dembow", "trap", "latin", "latino", "groove"), "funk"),
     (("rock", "indie", "punk", "alt", "alternative", "grunge"), "rock"),
 )
 
@@ -786,7 +898,7 @@ class AudioProcessor:
                 tick = last_tick + max(24, snap_step // 2)
 
             raw_end = self._seconds_to_tick_with_map(t_secs + dur_secs, audio_offset, bpms, ticks_per_beat, bpm)
-            duration = max(24, min(ticks_per_beat * 2, int(round(raw_end - tick))))
+            duration = max(24, min(ticks_per_beat * 8, int(round(raw_end - tick))))
             last_tick = tick
 
             notes.append(
@@ -803,6 +915,11 @@ class AudioProcessor:
                     "phraseEnd": bool(item.get("phrase_end", False)),
                 }
             )
+        # Prevent any held sustain tail from overlapping the next vocal word tick
+        for idx in range(len(notes) - 1):
+            max_dur = max(12, notes[idx + 1]["tick"] - notes[idx]["tick"] - 12)
+            if notes[idx]["duration"] > max_dur:
+                notes[idx]["duration"] = max_dur
         return notes
 
     def generate_frontend_notes(
@@ -1007,23 +1124,26 @@ class AudioProcessor:
 
                 note_type = "strum"
                 duration = 0
-                if source_tag == "basic_pitch" and midi_pitch is not None:
+                if target_instrument == "vocals":
+                    reason = f"Voz / Fraseo ({int(pitch_hz)} Hz)" if pitch_hz > 0 else "Frase vocal detectada"
+                elif source_tag == "basic_pitch" and midi_pitch is not None:
                     reason = f"Basic Pitch (MIDI {midi_pitch} · {int(pitch_hz)} Hz)"
                 else:
                     reason = f"Rasgueo ({int(pitch_hz)} Hz)" if pitch_hz > 0 else "Rasgueo rítmico"
 
-                # HOPO & Tap (fast passages within 1/16 or 1/8)
-                if (
-                    profile["allow_tap"]
-                    and genre_profile.get("allow_tap", True)
-                    and delta_ticks_prev <= snap_ticks
-                    and local_complexity >= 65
-                ):
-                    note_type = "tap"
-                    reason = "Tap/Slider (Pasaje rápido)"
-                elif profile["allow_hopo"] and delta_ticks_prev <= snap_ticks * 2 and local_complexity >= 30:
-                    note_type = "hopo"
-                    reason = "HOPO (Ligado rápido)"
+                # HOPO & Tap (fast passages within 1/16 or 1/8) - guitar/bass only
+                if target_instrument != "vocals":
+                    if (
+                        profile["allow_tap"]
+                        and genre_profile.get("allow_tap", True)
+                        and delta_ticks_prev <= snap_ticks
+                        and local_complexity >= 65
+                    ):
+                        note_type = "tap"
+                        reason = "Tap/Slider (Pasaje rápido)"
+                    elif profile["allow_hopo"] and delta_ticks_prev <= snap_ticks * 2 and local_complexity >= 30:
+                        note_type = "hopo"
+                        reason = "HOPO (Ligado rápido)"
 
                 # Sustain: use exact neural note end time when Basic Pitch provides it, else RMS tail
                 if target_instrument != "vocals" and delta_ticks_next >= ticks_per_beat:

@@ -163,10 +163,20 @@ def process_audio_asset(
                     run_options["neural_events"] = neural_events
                     engine_label = "Basic Pitch (ONNX)"
             elif target_instrument == "vocals":
-                whisper_words = transcribe_vocals_with_whisper(stem_path)
+                guide_lyrics = run_options.get("guide_lyrics")
+                whisper_words = transcribe_vocals_with_whisper(
+                    stem_path,
+                    y_stem=y_stem,
+                    sr=processor.sr,
+                    guide_lyrics=guide_lyrics if isinstance(guide_lyrics, str) else None,
+                )
                 if whisper_words:
                     run_options["whisper_words"] = whisper_words
-                    engine_label = "Faster-Whisper (Palabra por palabra)"
+                    engine_label = (
+                        "Faster-Whisper + Letra Guía (Karaoke)"
+                        if isinstance(guide_lyrics, str) and guide_lyrics.strip()
+                        else "Faster-Whisper (Palabra por palabra)"
+                    )
 
         onsets = processor.detect_notes_and_onsets(y_stem, instrument=target_instrument, options=run_options)
 

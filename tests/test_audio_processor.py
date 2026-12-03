@@ -427,6 +427,140 @@ class AudioProcessorTests(unittest.TestCase):
             self.assertLessEqual(lanes_max["easy"], 2)
             self.assertLessEqual(lanes_max["medium"], 3)
 
+    def test_latin_regional_and_extended_genres_resolve_and_calibrate_cleanly(self) -> None:
+        expected_aliases = {
+            "duranguense": "duranguense",
+            "Banda Sinaloense": "duranguense",
+            "Corrido Sierreño": "duranguense",
+            "merengue": "merengue",
+            "Merengue Mambo": "merengue",
+            "bachata": "bachata",
+            "Bachata / Bolero": "bachata",
+            "cumbia": "cumbia",
+            "Cumbia Sonidera": "cumbia",
+            "salsa": "salsa",
+            "Salsa Montuno": "salsa",
+            "jazz": "jazz",
+            "Jazz Fusión": "jazz",
+            "orchestral": "orchestral",
+            "Clásica / Soundtrack": "orchestral",
+            "Reggaetón Latino": "funk",
+        }
+        for raw, expected_key in expected_aliases.items():
+            resolved = self.processor.resolve_genre_profile(raw)
+            self.assertEqual(resolved["key"], expected_key, f"raw={raw}")
+            self.assertFalse(resolved["auto_detected"])
+
+        sample_events = {
+            "PART GUITAR": {
+                "default": [
+                    {
+                        "time": i * 0.16,
+                        "pitch": 300.0 + (i % 5) * 40.0,
+                        "centroid": 950.0,
+                        "chroma_class": i % 12,
+                        "chord_density": 2 if i % 4 == 0 else 1,
+                        "strength": 0.78 if i % 2 == 0 else 0.35,
+                        "rms": 0.20 if i % 2 == 0 else 0.06,
+                        "sustain_ratio": 0.2,
+                    }
+                    for i in range(1, 21)
+                ]
+            }
+        }
+        for genre_key in ("duranguense", "merengue", "bachata", "cumbia", "salsa", "jazz", "orchestral"):
+            generated = self.processor.generate_frontend_notes(
+                {"bpm": 135.0},
+                sample_events,
+                "guitar",
+                options={"bpm": 135.0, "difficulty": "expert", "genre": genre_key, "sensitivity": 60},
+            )
+            self.assertGreater(len(generated), 0, f"Expected notes for {genre_key}")
+
+    def test_karaoke_vocal_sustain_extension_and_guide_lyric_alignment(self) -> None:
+        import numpy as np
+        from app.modules.audio_processor.neural_models import (
+            align_whisper_with_guide_lyrics,
+            extend_sustained_vocal_durations,
+        )
+
+        # Synthetic isolated vocal stem: short word at 1.0..1.35s, then long held vowel from 1.5..3.7s
+        sr = 44100
+        y_stem = np.zeros(sr * 5, dtype=np.float32)
+        t_axis = np.arange(len(y_stem), dtype=np.float32) / float(sr)
+        short_mask = (t_axis >= 1.0) & (t_axis <= 1.35)
+        held_mask = (t_axis >= 1.5) & (t_axis <= 3.7)
+        y_stem[short_mask] = 0.25 * np.sin(2.0 * np.pi * 220.0 * t_axis[short_mask])
+        y_stem[held_mask] = 0.28 * np.sin(2.0 * np.pi * 240.0 * t_axis[held_mask])
+
+        # Whisper returned slightly misheard lyrics & short initial duration box on the held vowel
+        whisper_raw = [
+            {"time": 1.0, "duration_sec": 0.25, "lyric": "por", "confidence": 0.9},
+            {"time": 1.5, "duration_sec": 0.35, "lyric": "tando", "confidence": 0.88},
+        ]
+        guide_lrc = "[00:01.00] Por tu tanto"
+
+        aligned = align_whisper_with_guide_lyrics(whisper_raw, guide_lrc)
+        self.assertEqual([w["lyric"] for w in aligned], ["Por", "tu", "tanto"])
+        self.assertTrue(aligned[0]["phrase_start"])
+        self.assertTrue(aligned[-1]["phrase_end"])
+
+        extended = extend_sustained_vocal_durations(aligned, y_stem, sr=sr)
+        # Held word ("tanto" at ~1.5s) should stretch past 2.0s while stopping before silence (~3.7s)
+        self.assertGreaterEqual(extended[-1]["duration_sec"], 1.8)
+        self.assertLessEqual(extended[-1]["duration_sec"], 2.6)
+
+        # Converter should preserve long karaoke sustains (> 2 beats = 384 ticks at 120 BPM) without overlapping
+        notes = self.processor.generate_frontend_notes(
+            {"bpm": 120.0},
+            {"PART VOCALS": {"default": []}},
+            "vocals",
+            ticks_per_beat=192,
+            options={"bpm": 120.0, "whisper_words": extended},
+        )
+        self.assertEqual([n["lyric"] for n in notes], ["Por", "tu", "tanto"])
+        self.assertGreater(notes[-1]["duration"], 384)
+        for i in range(len(notes) - 1):
+            self.assertLessEqual(notes[i]["tick"] + notes[i]["duration"], notes[i + 1]["tick"])
+
+    def test_whisper_passes_16khz_float32_ndarray_and_vocal_dsp_never_labels_rasgueo(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import numpy as np
+        from app.modules.audio_processor.neural_models import transcribe_vocals_with_whisper
+
+        captured = {}
+
+        class DummyModel:
+            def transcribe(self, audio, **kwargs):
+                captured["audio"] = audio
+                captured["kwargs"] = kwargs
+                seg = SimpleNamespace(
+                    start=0.5,
+                    words=[SimpleNamespace(start=0.5, end=0.9, word=" cantar", probability=0.95)],
+                )
+                return iter([seg]), SimpleNamespace(language="es")
+
+        y_44k = 0.2 * np.sin(2.0 * np.pi * 220.0 * (np.arange(44100 * 2, dtype=np.float32) / 44100.0))
+        with patch("app.modules.audio_processor.neural_models._get_whisper_model", return_value=DummyModel()):
+            res = transcribe_vocals_with_whisper("unused.wav", y_stem=y_44k, sr=44100)
+
+        self.assertIsInstance(captured["audio"], np.ndarray)
+        self.assertEqual(captured["audio"].dtype, np.float32)
+        self.assertEqual(len(captured["audio"]), 32000)
+        self.assertEqual(res[0]["lyric"], "cantar")
+
+        # Vocal DSP fallback must never emit guitar "Rasgueo" reasons
+        dsp_vocal_notes = self.processor.generate_frontend_notes(
+            {"bpm": 120.0},
+            {"PART VOCALS": {"default": [{"time": 1.0, "pitch": 220.0, "strength": 0.9, "rms": 0.25}]}},
+            "vocals",
+            options={"bpm": 120.0, "difficulty": "expert"},
+        )
+        self.assertEqual(len(dsp_vocal_notes), 1)
+        self.assertNotIn("Rasgueo", dsp_vocal_notes[0]["reason"])
+        self.assertIn("Voz", dsp_vocal_notes[0]["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

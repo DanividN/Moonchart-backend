@@ -28,10 +28,11 @@ class SecurityAndValidationTests(unittest.TestCase):
         self.assertTrue(verify_password(plain, hashed))
         self.assertFalse(verify_password("WrongPassword!", hashed))
 
-        # bcrypt 5.0 rejects >72-byte inputs unless truncated safely in security.py
+        # Passwords with identical first 72 bytes must remain distinct.
         long_password = "a" * 100
         long_hash = get_password_hash(long_password)
         self.assertTrue(verify_password(long_password, long_hash))
+        self.assertFalse(verify_password("a" * 99 + "b", long_hash))
 
     def test_user_create_prevents_mass_assignment_and_short_passwords(self):
         with self.assertRaises(ValidationError):
@@ -159,6 +160,14 @@ class SecurityAndValidationTests(unittest.TestCase):
             # Second status update marks job as failed
             statuses = [call.args[1] for call in mock_update.call_args_list]
             self.assertIn("failed", statuses)
+
+    def test_manual_audio_assets_registration_endpoint_is_removed(self):
+        client = TestClient(app)
+        resp = client.post(
+            "/api/v1/audio/assets",
+            json={"asset_type": "master", "s3_key": "storage/input/other_user.mp3"},
+        )
+        self.assertIn(resp.status_code, (404, 405))
 
 
 if __name__ == "__main__":

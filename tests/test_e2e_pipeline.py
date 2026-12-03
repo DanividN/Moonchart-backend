@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import time
 import unittest
 import uuid
@@ -7,6 +8,20 @@ import uuid
 import httpx
 import numpy as np
 import soundfile as sf
+
+
+def mailbox_token(email: str, purpose: str) -> str:
+    base = os.getenv("E2E_MAILPIT_URL", "http://127.0.0.1:8025")
+    with httpx.Client(base_url=base, timeout=4) as inbox:
+        for _ in range(30):
+            items = inbox.get("/api/v1/search", params={"query": f"to:{email}"}).raise_for_status().json()["messages"]
+            for item in items:
+                mail = inbox.get(f"/api/v1/message/{item['ID']}").raise_for_status().json()
+                match = re.search(r"#" + purpose + r"=([A-Za-z0-9_-]+)", mail["Text"])
+                if match:
+                    return match.group(1)
+            time.sleep(0.2)
+    raise AssertionError("El buzón local no recibió el enlace esperado")
 
 
 def _build_synthetic_wav_bytes(duration_sec: float = 1.5, sr: int = 44100) -> bytes:
@@ -31,6 +46,72 @@ def _build_synthetic_wav_bytes(duration_sec: float = 1.5, sr: int = 44100) -> by
 )
 class LiveStackE2EPipelineTests(unittest.TestCase):
     base_url = os.getenv("E2E_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+
+    def test_account_lifecycle(self):
+        email = f"beta_{uuid.uuid4().hex}@example.com"
+        password = uuid.uuid4().hex
+        users = "/api/v1/users/"
+        headers = {"Origin": "http://localhost:3300", "X-Mooncharts-Client": "editor"}
+        with httpx.Client(base_url=self.base_url, headers=headers) as browser, httpx.Client(base_url=self.base_url) as other:
+            def login(secret):
+                return browser.post(users + "session", data={"username": email, "password": secret})
+
+            self.assertEqual(browser.post(users + "register", json={"email": email, "password": password}).status_code, 200)
+            logged_in = login(password)
+            self.assertEqual(logged_in.status_code, 200)
+            self.assertIn("httponly", logged_in.headers["set-cookie"].lower())
+            self.assertFalse(logged_in.json()["email_verified"])
+            self.assertEqual(browser.get(users + "me").status_code, 200)
+            self.assertEqual(browser.post("/api/v1/audio/import-con", files={"file": ("sample", b"x")}).status_code, 403)
+            old_link = mailbox_token(email, "verify")
+            self.assertEqual(browser.post(users + "resend-verification").status_code, 202)
+            deadline = time.monotonic() + 8
+            link = old_link
+            while link == old_link and time.monotonic() < deadline:
+                link = mailbox_token(email, "verify")
+                time.sleep(0.1)
+            self.assertFalse(link == old_link, "Reenviar debe emitir un nuevo enlace")
+            self.assertEqual(browser.post(users + "verify-email", json={"token": old_link}).status_code, 400)
+            self.assertEqual(browser.post(users + "verify-email", json={"token": link}).status_code, 204)
+            self.assertEqual(browser.post(users + "verify-email", json={"token": link}).status_code, 400)
+            self.assertTrue(browser.get(users + "me").json()["email_verified"])
+            self.assertEqual(browser.post(users + "logout", headers={"Origin": "https://invalid.example"}).status_code, 403)
+
+            def second_session(secret):
+                token = other.post(users + "login", data={"username": email, "password": secret}).json()["access_token"]
+                other.headers["Authorization"] = "Bearer " + token
+
+            second_session(password)
+            self.assertEqual(browser.post(users + "logout").status_code, 204)
+            self.assertEqual(browser.get(users + "me").status_code, 401)
+            self.assertEqual(other.get(users + "me").status_code, 200)
+            self.assertEqual(login(password).status_code, 200)
+            self.assertEqual(browser.post(users + "logout-all").status_code, 204)
+            self.assertEqual(other.get(users + "me").status_code, 401)
+
+            self.assertEqual(login(password).status_code, 200)
+            second_session(password)
+            known = browser.post(users + "forgot-password", json={"email": email})
+            unknown = browser.post(users + "forgot-password", json={"email": "missing-" + email})
+            self.assertEqual((known.status_code, known.json()), (unknown.status_code, unknown.json()))
+            self.assertEqual(known.status_code, 202)
+            reset = {"token": mailbox_token(email, "reset"), "password": uuid.uuid4().hex}
+            self.assertEqual(browser.post(users + "reset-password", json=reset).status_code, 204)
+            self.assertEqual(browser.post(users + "reset-password", json=reset).status_code, 400)
+            self.assertEqual(browser.get(users + "me").status_code, 401)
+            self.assertEqual(other.get(users + "me").status_code, 401)
+            self.assertEqual(login(password).status_code, 401)
+            self.assertEqual(login(reset["password"]).status_code, 200)
+
+            new_password = uuid.uuid4().hex
+            change = {"current_password": password, "password": new_password}
+            self.assertEqual(browser.post(users + "change-password", json=change).status_code, 400)
+            change["current_password"] = reset["password"]
+            second_session(change["current_password"])
+            self.assertEqual(browser.post(users + "change-password", json=change).status_code, 204)
+            self.assertEqual(other.get(users + "me").status_code, 401)
+            self.assertEqual(browser.get(users + "me").status_code, 401)
+            self.assertEqual(login(new_password).status_code, 200)
 
     def test_full_auth_project_audio_celery_and_idor_flow(self):
         run_id = uuid.uuid4().hex[:10]
@@ -58,6 +139,8 @@ class LiveStackE2EPipelineTests(unittest.TestCase):
             self.assertEqual(reg_a.status_code, 200, reg_a.text)
             self.assertEqual(reg_a.json()["role"], "user")
 
+            verification = mailbox_token(user_a_email, "verify")
+            self.assertEqual(client.post("/api/v1/users/verify-email", json={"token": verification}).status_code, 204)
             login_a = client.post(
                 "/api/v1/users/login",
                 data={"username": user_a_email, "password": password},
