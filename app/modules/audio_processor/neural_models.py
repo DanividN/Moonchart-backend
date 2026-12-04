@@ -573,7 +573,7 @@ def align_whisper_with_guide_lyrics(
     return _align_token_sequence(flat_guide, ordered_whisper, first_t, last_t)
 
 
-def _prepare_whisper_audio_16k(
+def prepare_vocal_audio_16k(
     audio_path: str,
     y_stem: np.ndarray | None = None,
     sr: int = 44100,
@@ -611,7 +611,7 @@ def transcribe_vocals_with_whisper(
 
     try:
         model = _get_whisper_model()
-        audio_16k = _prepare_whisper_audio_16k(audio_path, y_stem=y_stem, sr=sr)
+        audio_16k = prepare_vocal_audio_16k(audio_path, y_stem=y_stem, sr=sr)
         prompt_text, _ = parse_guide_lyrics(guide_lyrics)
         transcribe_kwargs: dict[str, Any] = {
             "word_timestamps": True,

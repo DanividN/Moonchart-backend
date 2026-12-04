@@ -8,12 +8,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 from app.core.config import settings
+from app.modules.audio_processor.forced_lyrics import UnsupportedLyrics, force_align_lyrics
 from app.modules.audio_processor.models import AudioAsset, ProcessingJob
 from app.modules.audio_processor.neural_models import (
+    prepare_vocal_audio_16k,
+    extend_sustained_vocal_durations,
+    parse_guide_lyrics,
     transcribe_melodic_with_basic_pitch,
     transcribe_vocals_with_whisper,
 )
 from app.modules.audio_processor.processor import AudioProcessor
+from app.modules.audio_processor.vocal_melody import align_vocal_pitches, detect_vocal_pitches, write_vocal_midi
 from app.modules.projects.models import Project  # noqa: F401 - register FK table in SQLAlchemy metadata
 from app.modules.users.models import User  # noqa: F401 - register FK table in SQLAlchemy metadata
 from app.worker.celery_app import celery_app
@@ -148,6 +153,7 @@ def process_audio_asset(
         genre_profile = processor.resolve_genre_profile(run_options.get("genre"), y_stem=y_stem)
         run_options["genre_profile"] = genre_profile
 
+        vocal_words = None
         use_neural = bool(run_options.get("use_neural_model", True))
         engine_label = "DSP Multi-Banda + HPSS"
 
@@ -164,21 +170,48 @@ def process_audio_asset(
                     engine_label = "Basic Pitch (ONNX)"
             elif target_instrument == "vocals":
                 guide_lyrics = run_options.get("guide_lyrics")
-                whisper_words = transcribe_vocals_with_whisper(
-                    stem_path,
-                    y_stem=y_stem,
-                    sr=processor.sr,
-                    guide_lyrics=guide_lyrics if isinstance(guide_lyrics, str) else None,
-                )
-                if whisper_words:
-                    run_options["whisper_words"] = whisper_words
-                    engine_label = (
-                        "Faster-Whisper + Letra Guía (Karaoke)"
-                        if isinstance(guide_lyrics, str) and guide_lyrics.strip()
-                        else "Faster-Whisper (Palabra por palabra)"
+                _, stanzas = parse_guide_lyrics(guide_lyrics if isinstance(guide_lyrics, str) else None)
+                if stanzas and all(stanza["seconds"] is None for stanza in stanzas):
+                    audio_16k = prepare_vocal_audio_16k(stem_path, y_stem, processor.sr)
+                    try:
+                        vocal_words = force_align_lyrics(audio_16k, stanzas)
+                    except UnsupportedLyrics as exc:
+                        warnings.append({
+                            "id": f"w-lyrics-format-{job_id}", "severity": "warning", "tick": 0,
+                            "message": f"{exc} Se usará Whisper con letra guía.",
+                        })
+                    else:
+                        vocal_words = extend_sustained_vocal_durations(vocal_words, y_stem, processor.sr)
+                        engine_label = "Wav2Vec2 (alineación forzada con TXT)"
+                        uncertain = sum(word["confidence"] < 0.5 for word in vocal_words)
+                        if uncertain:
+                            warnings.append({
+                                "id": f"w-lyrics-{job_id}", "severity": "warning", "tick": 0,
+                                "message": f"{uncertain} palabras tienen baja confianza acústica. Revisa sus tiempos.",
+                            })
+                if vocal_words is None:
+                    vocal_words = transcribe_vocals_with_whisper(
+                        stem_path,
+                        y_stem=y_stem,
+                        sr=processor.sr,
+                        guide_lyrics=guide_lyrics if isinstance(guide_lyrics, str) else None,
                     )
+                    if vocal_words:
+                        engine_label = (
+                            "Faster-Whisper + Letra Guía (Karaoke)"
+                            if isinstance(guide_lyrics, str) and guide_lyrics.strip()
+                            else "Faster-Whisper (Palabra por palabra)"
+                        )
 
-        onsets = processor.detect_notes_and_onsets(y_stem, instrument=target_instrument, options=run_options)
+        if target_instrument == "vocals":
+            if not stem_path or not os.path.exists(stem_path):
+                raise ValueError("Falta el stem vocal necesario para detectar la melodía.")
+            pitches = detect_vocal_pitches(y_stem, processor.sr)
+            run_options["vocal_events"] = align_vocal_pitches(pitches, vocal_words or [])
+            engine_label = (engine_label + " + " if vocal_words else "") + "Melodía vocal (YIN)"
+            onsets = {}
+        else:
+            onsets = processor.detect_notes_and_onsets(y_stem, instrument=target_instrument, options=run_options)
 
         midi_track_map = {
             "guitar": "PART GUITAR",
@@ -191,7 +224,6 @@ def process_audio_asset(
 
         midi_filename = f"chart_{job_id}.mid"
         local_midi_path = os.path.join(local_output_dir, midi_filename)
-        processor.generate_midi_chart(tempo_data, track_onsets, local_midi_path, options=run_options)
 
         frontend_notes = processor.generate_frontend_notes(
             tempo_data,
@@ -200,6 +232,12 @@ def process_audio_asset(
             ticks_per_beat=int(run_options.get("ticks_per_beat", 192) or 192),
             options=run_options,
         )
+
+        if target_instrument == "vocals":
+            write_vocal_midi(local_midi_path, frontend_notes, int(run_options.get("ticks_per_beat") or 192),
+                             float(run_options.get("bpm") or detected_bpm), run_options.get("bpms"))
+        else:
+            processor.generate_midi_chart(tempo_data, track_onsets, local_midi_path, options=run_options)
 
         genre_origin = "Auto-detectado" if genre_profile.get("auto_detected") else "Manual"
         warnings.append(

@@ -25,6 +25,7 @@ ffmpeg-python>=0.2.0
 numpy>=1.24.0
 librosa>=0.10.0
 pretty_midi>=0.2.10
+mido>=1.2.10
 soundfile>=0.12.1
 demucs>=4.0.0
 scipy>=1.11.0
@@ -36,5 +37,6 @@ torchcodec
 # Neural Audio / Lyrics Inference (Basic Pitch ONNX requires `--no-deps basic-pitch` on Python 3.13+)
 faster-whisper>=1.1.0
 onnxruntime>=1.20.0
+huggingface-hub>=0.26.0
 resampy>=0.4.2
 mir-eval>=0.7

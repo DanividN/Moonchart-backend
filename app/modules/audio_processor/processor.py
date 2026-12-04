@@ -889,16 +889,22 @@ class AudioProcessor:
             t_secs = float(item.get("time", 0.0))
             dur_secs = float(item.get("duration_sec", 0.2))
             lyric = str(item.get("lyric", "")).strip()
-            if not lyric:
+            measured = "vocalPitch" in item
+            if not lyric and not measured:
                 continue
 
             raw_tick = self._seconds_to_tick_with_map(t_secs, audio_offset, bpms, ticks_per_beat, bpm)
-            tick, snap_step = self._adaptive_snap_tick(raw_tick, ticks_per_beat, quantization)
-            if tick <= last_tick:
-                tick = last_tick + max(24, snap_step // 2)
-
             raw_end = self._seconds_to_tick_with_map(t_secs + dur_secs, audio_offset, bpms, ticks_per_beat, bpm)
-            duration = max(24, min(ticks_per_beat * 8, int(round(raw_end - tick))))
+            if measured:
+                if raw_end <= 0:
+                    continue
+                tick = max(last_tick + 1, round(raw_tick))
+                duration = max(1, round(raw_end) - tick)
+            else:
+                tick, snap_step = self._adaptive_snap_tick(raw_tick, ticks_per_beat, quantization)
+                if tick <= last_tick:
+                    tick = last_tick + max(24, snap_step // 2)
+                duration = max(24, min(ticks_per_beat * 8, int(round(raw_end - tick))))
             last_tick = tick
 
             notes.append(
@@ -907,7 +913,8 @@ class AudioProcessor:
                     "tick": tick,
                     "lane": 0,
                     "confidence": float(item.get("confidence", 0.85)),
-                    "reason": f"Whisper IA: \"{lyric}\"",
+                    "reason": f"Melodía vocal · MIDI {item['vocalPitch']}" if item.get("vocalPitch") is not None else f"Letra · {lyric}",
+                    **({"vocalPitch": item["vocalPitch"]} if measured else {}),
                     "duration": duration,
                     "type": "strum",
                     "lyric": lyric,
@@ -917,7 +924,8 @@ class AudioProcessor:
             )
         # Prevent any held sustain tail from overlapping the next vocal word tick
         for idx in range(len(notes) - 1):
-            max_dur = max(12, notes[idx + 1]["tick"] - notes[idx]["tick"] - 12)
+            gap = notes[idx + 1]["tick"] - notes[idx]["tick"]
+            max_dur = gap if "vocalPitch" in notes[idx] else max(12, gap - 12)
             if notes[idx]["duration"] > max_dur:
                 notes[idx]["duration"] = max_dur
         return notes
@@ -946,6 +954,10 @@ class AudioProcessor:
         quantization = int(options.get("quantization") or 16)
         ticks_per_beat = int(options.get("ticks_per_beat", ticks_per_beat) or 192)
 
+        if target_instrument == "vocals" and "vocal_events" in options:
+            return self._build_whisper_vocal_notes(
+                options["vocal_events"], bpm, bpms_map, audio_offset, quantization, ticks_per_beat
+            )
         whisper_words = options.get("whisper_words")
         if target_instrument == "vocals" and isinstance(whisper_words, list) and len(whisper_words) > 0:
             vocal_notes = self._build_whisper_vocal_notes(
